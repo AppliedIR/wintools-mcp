@@ -71,9 +71,10 @@ def folder_record(path: str | Path) -> dict | bool:
             if n in names:
                 members.append(Path(top, n))
                 size += st.st_size
-                if st.st_size > HASH_LIMIT:
+                over = len(members) > FOLDER_FILES or size > FOLDER_BYTES
+                if over or st.st_size > HASH_LIMIT:  # stop here, not after the walk
                     return True
-    if errors or not members or len(members) > FOLDER_FILES or size > FOLDER_BYTES:
+    if errors or not members:
         return True
     try:
         pairs = [(m.relative_to(root).as_posix(), _chunked_sha256(m)) for m in members]
