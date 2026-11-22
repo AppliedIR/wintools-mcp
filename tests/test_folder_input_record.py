@@ -136,6 +136,19 @@ def test_r3_what_a_digest_cannot_pin_keeps_the_old_record(case, tools, kind):  #
     assert rec["folder"] is True and "sha256" not in rec
 
 
+# R3 CONTROL: a member the walk saw but can't then be read (removed or locked
+# in between) gives no digest: the old record
+def test_r3_a_member_that_fails_to_hash_keeps_the_old_record(tmp_path, monkeypatch):
+    folder, _pairs = _prefetch(tmp_path)
+    assert isinstance(operation.folder_record(folder), dict)  # readable: a digest
+
+    def unreadable(p):
+        raise OSError(13, "locked", str(p))
+
+    monkeypatch.setattr(operation, "_chunked_sha256", unreadable)
+    assert operation.folder_record(folder) is True  # True: no digest
+
+
 def _pecmd(tools, case, *args) -> dict:  # noqa: F811
     """PECmd (catalog file flag -f, output flag --csv) with a CSV written."""
     exe = Path(tools["hayabusa"]).parent.parent / "PECmd.exe"
