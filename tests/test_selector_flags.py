@@ -34,4 +34,9 @@ def test_a_selector_flags_value_is_not_an_input(case, more_tools, tool, args):  
     resp = _run(more_tools, tool, calls=calls, command=[tool, *args])
     assert resp["success"] is True and len(calls) == 1, resp
     (entry,) = _entries(case)
-    assert entry.get("inputs", []) == []  # nothing read from the case
+    # -z's two folders are what autorunsc reads (Sysinternals' Autoruns page):
+    # parsed inputs (0.6.6.3, item 2); -a's "*" is a selector, not a path
+    assert [(i["sift_path"], i["found"]) for i in entry["inputs"]] == [
+        ("evidence/Windows", "parsed"),
+        ("evidence/Users/u", "parsed"),
+    ]

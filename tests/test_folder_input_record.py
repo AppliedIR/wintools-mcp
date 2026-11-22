@@ -80,6 +80,30 @@ def test_r3_over_a_limit_it_is_recorded_as_before(case, tools, monkeypatch, limi
     assert rec["folder"] is True and "sha256" not in rec
 
 
+# R3 RED: over a limit, the walk stops at the entry that passes it (limit + 1
+# files, or the file that takes the bytes over); not the whole tree first
+@pytest.mark.parametrize("limit, seen", [
+    (("FOLDER_FILES", 3), 4),  # the 4th file passes 3 files
+    (("FOLDER_BYTES", 25), 3),  # 10-byte files: the 3rd passes 25 bytes
+], ids=["files", "bytes"])  # fmt: skip
+def test_r3_over_a_limit_the_walk_stops(tmp_path, monkeypatch, limit, seen):
+    folder = tmp_path / "big"
+    folder.mkdir()
+    for i in range(10):
+        (folder / f"{i}.pf").write_bytes(b"x" * 10)
+    monkeypatch.setattr(operation, *limit)
+    lstat, walked = os.lstat, []
+
+    def counted(p, *a, **kw):
+        if str(p).startswith(str(folder)):
+            walked.append(p)
+        return lstat(p, *a, **kw)
+
+    monkeypatch.setattr(operation.os, "lstat", counted)
+    assert operation.folder_record(folder) is True
+    assert len(walked) == seen
+
+
 def _odd(folder: Path, kind: str) -> None:
     """A folder whose bytes a digest of its regular files would not pin: what
     the tool reads through a link or a special file, or a member the walk
