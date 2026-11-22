@@ -775,26 +775,6 @@ def create_server(config: WintoolsConfig | None = None) -> FastMCP:
                 return str(Path(op_dir) / path)
             return path
 
-        detection_method = ""
-        parsed: list[str] = []
-        if td and td.input_flag and td.input_flag in command:
-            idx = command.index(td.input_flag)
-            if idx + 1 < len(command):
-                parsed = [where(command[idx + 1])]
-                detection_method = "catalog"
-        if not parsed:
-            parsed = [
-                where(t)
-                for t in command[1:]
-                if not t.startswith("-") and Path(where(t)).is_file()
-            ]
-            if parsed:
-                detection_method = "parsed"
-            elif not (td and not td.input_flag):
-                detection_method = "none"
-        found = {_real(p) for p in parsed}
-        declared = [where(p) for p in input_files or [] if _real(where(p)) not in found]
-
         # What the command writes: an output flag's value. Not there yet, and
         # never refused
         out_flags = set(OUTPUT_FLAGS)
@@ -805,6 +785,27 @@ def create_server(config: WintoolsConfig | None = None) -> FastMCP:
             for i in range(1, len(command) - 1)
             if command[i].lower() in out_flags
         }
+
+        detection_method = ""
+        parsed: list[str] = []
+        if td and td.input_flag and td.input_flag in command:
+            idx = command.index(td.input_flag)
+            if idx + 1 < len(command):
+                parsed = [where(command[idx + 1])]
+                detection_method = "catalog"
+        if not parsed:  # a file named, or a folder by its full path; not a write
+            for t in command[1:]:
+                p = where(t)
+                if t.startswith("-") or t in writes or _real(p) in map(_real, parsed):
+                    continue
+                if Path(p).is_file() or (Path(t).is_absolute() and Path(p).is_dir()):
+                    parsed.append(p)
+            if parsed:
+                detection_method = "parsed"
+            elif not (td and not td.input_flag):
+                detection_method = "none"
+        found = {_real(p) for p in parsed}
+        declared = [where(p) for p in input_files or [] if _real(where(p)) not in found]
 
         # A path on the share the command names that the share doesn't show,
         # and so no input was found for, is never run on: the tool would find
@@ -860,13 +861,13 @@ def create_server(config: WintoolsConfig | None = None) -> FastMCP:
                 p = p.resolve()
                 if p.is_file():
                     record = operation.file_record(p, cfg.share_root)
-                else:  # a folder is recorded without a hash
+                else:  # a folder: its members' digest, as sift's tracer reads it
                     rel = to_share_relative(str(p), cfg.share_root)
                     record = {
                         "path": str(p),
                         "share_path": rel,
                         "sift_path": rel.lstrip("/"),
-                        "folder": True,
+                        "folder": operation.folder_record(p),
                     }
             except OSError as e:
                 record = {"path": str(p), "error": e.strerror or str(e)}
