@@ -204,7 +204,7 @@ RAISES = {  # row: (what execute raises, the folder stays, the error starts with
     "timeout": (ExecutionTimeoutError("timed out after 300s"), False, ""),
     "other-exception": (OSError(5, "Access is denied"), False, ""),
     "timeout-stays": (ExecutionTimeoutError("Command timed out: WxTCmd"), True, ""),
-    "unexpected-stays": (  # its type only: the folder is in the server log
+    "unexpected-stays": (  # its type only, and the folder the examiner removes
         PermissionError(13, "Access is denied"),
         True,
         "wintools-mcp failed unexpectedly on run_windows_command (RuntimeError)",
@@ -239,10 +239,12 @@ def test_the_work_folder_goes_or_is_named_whatever_the_run_raises(
         if Path(seen["cwd"]).exists():
             os.chmod(seen["cwd"], 0o700)
     err = resp.get("error") or ""
-    named = stays and "unexpectedly" not in start
     assert _inside(seen["cwd"], wtemp) and resp["success"] is False, (seen, resp)
     assert Path(seen["cwd"]).exists() is stays, seen
-    assert (seen["cwd"] in err) is named and err.startswith(start), err
+    assert (seen["cwd"] in err) is stays and err.startswith(start), err
+    if "unexpectedly" in start:  # the folder, never the exception's own text
+        assert "Access is denied" not in json.dumps(resp), resp
+        assert seen["cwd"] in resp["next_step"], resp
     if isinstance(exc, ExecutionTimeoutError):
         assert resp.get("stopped") == "timeout", resp
 
