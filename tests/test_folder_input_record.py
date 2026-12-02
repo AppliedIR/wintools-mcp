@@ -149,6 +149,39 @@ def test_r3_a_member_that_fails_to_hash_keeps_the_old_record(tmp_path, monkeypat
     assert operation.folder_record(folder) is True  # True: no digest
 
 
+def _lstat_fails_for(monkeypatch, member: Path) -> None:
+    """os.lstat fails for one member (removed or denied after the walk listed
+    it); every other path is read as usual."""
+    lstat = os.lstat
+
+    def failing(p, *a, **kw):
+        if os.fspath(p) == str(member):
+            raise OSError(13, "denied", str(p))
+        return lstat(p, *a, **kw)
+
+    monkeypatch.setattr(operation.os, "lstat", failing)
+
+
+# R3 RED (after CR): a member the walk listed but can't then lstat gives the
+# old record, `folder: true`, as on the base; not an exception
+def test_r3_a_member_that_fails_to_lstat_keeps_the_old_record(tmp_path, monkeypatch):
+    folder, _pairs = _prefetch(tmp_path)
+    _lstat_fails_for(monkeypatch, folder / "B.pf")
+    assert operation.folder_record(folder) is True
+
+
+# R3 RED (after CR): through the server, the folder's record keeps its share
+# and SIFT paths with `folder: true`, not {path, error}
+def test_r3_a_member_that_fails_to_lstat_keeps_the_folder_record(case, tools, monkeypatch):  # noqa: F811
+    folder, _pairs = _prefetch(case)
+    _lstat_fails_for(monkeypatch, folder / "B.pf")
+    rec = _hayabusa(case, tools, folder)
+    assert "error" not in rec, rec
+    assert rec.get("folder") is True and "sha256" not in rec
+    assert rec["sift_path"] == "extractions/stage1"
+    assert rec["share_path"].replace("\\", "/").lstrip("/") == "extractions/stage1"
+
+
 def _pecmd(tools, case, *args) -> dict:  # noqa: F811
     """PECmd (catalog file flag -f, output flag --csv) with a CSV written."""
     exe = Path(tools["hayabusa"]).parent.parent / "PECmd.exe"
