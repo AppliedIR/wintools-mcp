@@ -4,7 +4,10 @@ opensearch-mcp names the steps that staged a file (their audit ids) when it
 runs a tool on that file. The ids go on each input record whose path is one
 the caller listed in ``input_files``, whether the command names that file too
 or not; an input the caller didn't list carries none. A bad ``produced_by``
-is refused, and nothing runs. A call without one records what it always did.
+is refused, and nothing runs: a wrong type by the MCP layer's argument check,
+with no audit entry, as for any typed parameter; a list of strings that breaks
+a cap (256 ids, each 1 to 256 characters, no NUL) by the tool, audited. A call
+without one records what it always did.
 
 The share is a local folder that is the active case; the tool is a stand-in
 file, and Popen is replaced. No process starts. Values are synthetic.
@@ -13,9 +16,12 @@ file, and Popen is replaced. No process starts. Values are synthetic.
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import patch
 
+import anyio
 import pytest
-from test_run_records import _csv, _entries, _evtx, _run, case, tools  # noqa: F401
+from mcp.server.fastmcp.exceptions import ToolError
+from test_run_records import _csv, _entries, _evtx, _popen, _run, case, tools  # noqa: F401
 
 from wintools_mcp import server as srv
 
@@ -72,7 +78,7 @@ def test_a_listed_path_in_another_form_still_matches(case, tools):  # noqa: F811
     assert record["produced_by"] == IDS
 
 
-def test_an_input_only_the_caller_lists_carries_it_one_it_did_not_list_none(case, tools):  # noqa: F811
+def test_a_declared_listed_input_carries_it_an_unlisted_one_none(case, tools):  # noqa: F811
     ev = _evtx(case)
     other = case / "evidence" / "other.evtx"
     other.write_bytes(b"other")
@@ -95,13 +101,69 @@ def test_an_input_only_the_caller_lists_carries_it_one_it_did_not_list_none(case
 
 @pytest.mark.parametrize(
     "bad",
+    ["sift-x-001", ["sift-x-001", 7]],  # a string, not a list; an item not a string
+    ids=["string", "not-a-string"],
+)
+def test_a_wrong_type_is_refused_by_the_mcp_layer_and_nothing_runs(case, tools, bad):  # noqa: F811
+    ev = _evtx(case)
+    calls: list = []
+    args = {
+        "command": ["EvtxECmd", "-f", str(ev)],
+        "purpose": "row",
+        "input_files": [str(ev)],
+        "produced_by": bad,
+    }
+    server = srv.create_server()
+    with (
+        patch(
+            "wintools_mcp.tools.generic.find_tool",
+            side_effect=lambda name: tools["evtxecmd"],
+        ),
+        patch(
+            "wintools_mcp.executor.subprocess.Popen",
+            side_effect=_popen(_csv, calls=calls),
+        ),
+        pytest.raises(ToolError, match="produced_by"),
+    ):
+        anyio.run(server.call_tool, "run_windows_command", args)
+    assert calls == []
+    assert [e for e in _entries(case) if e["tool"] == "run_windows_command"] == []
+
+
+@pytest.mark.parametrize(
+    "good",
+    [[f"sift-x-{i:03}" for i in range(256)], ["x" * 256]],
+    ids=["256-ids", "256-chars"],
+)
+def test_produced_by_at_each_cap_is_taken(case, tools, good):  # noqa: F811
+    ev = _evtx(case)
+    resp = _run(
+        tools,
+        "evtxecmd",
+        _csv,
+        command=["EvtxECmd", "-f", str(ev)],
+        input_files=[str(ev)],
+        produced_by=good,
+    )
+    assert resp["success"] is True, resp
+    (entry,) = _entries(case)
+    assert entry["params"]["produced_by"] == good
+    for inputs in (entry["inputs"], resp["inputs"]):
+        (record,) = inputs
+        assert record["produced_by"] == good
+
+
+@pytest.mark.parametrize(
+    "bad",
     [
-        "sift-x-001",  # a string, not a list
-        ["sift-x-001", 7],  # an item that is not a string
-        ["x" * (srv._MAX_CMD_ARG + 1)],  # an item over any id's length
-        ["sift-x-001"] * 10_000,  # more ids than any run reads files from
+        "sift-x-001",  # a string, not a list (a direct caller; MCP refuses it first)
+        ["sift-x-001", 7],  # an item that is not a string (likewise)
+        ["x" * 257],  # one over the id length cap, 256
+        [f"sift-x-{i:03}" for i in range(257)],  # one over the count cap, 256
+        ["sift-x-001", ""],  # an empty id
+        ["sift-x\x00-001"],  # a NUL in an id
     ],
-    ids=["string", "not-a-string", "too-long", "too-many"],
+    ids=["string", "not-a-string", "257-chars", "257-ids", "empty-id", "nul"],
 )
 def test_a_bad_produced_by_is_refused_and_nothing_runs(case, tools, bad):  # noqa: F811
     ev = _evtx(case)
