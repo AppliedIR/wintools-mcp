@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
+import codecs
+import functools
+import inspect
 import logging
 import time
+from pathlib import Path
 
+import anyio
 from mcp.server.fastmcp import FastMCP
 
+from wintools_mcp import jobs, versions
 from wintools_mcp.audit import AuditWriter
 from wintools_mcp.catalog import get_tool_def
 from wintools_mcp.config import WintoolsConfig, get_config
-from wintools_mcp.exceptions import WintoolsError
+from wintools_mcp.exceptions import ExecutionTimeoutError, WintoolsError
 from wintools_mcp.response import build_response
 
 logger = logging.getLogger(__name__)
@@ -53,16 +60,206 @@ Forensic methodology available via forensic-mcp resources.\
 """
 
 
+def _real(path: str) -> str:
+    """`path` resolved, or as given when it can't be: over SMB Windows can
+    fail with an error a non-strict resolve doesn't swallow (WinError 59)."""
+    from pathlib import Path
+
+    try:
+        return str(Path(path).resolve())
+    except OSError:
+        return path
+
+
+def _in_share(path: str, share_root: str) -> bool:
+    """`path` is on the share: under its root as given, or once resolved (a
+    mapped drive resolves to the share's UNC path)."""
+    root = share_root.replace("\\", "/").rstrip("/").lower()
+    return bool(root) and any(
+        p.replace("\\", "/").lower().startswith(root + "/") for p in (path, _real(path))
+    )
+
+
+def _seen(path: str) -> bool:
+    """`path` is there as the share shows it; an error reading it is not."""
+    from pathlib import Path
+
+    try:
+        return Path(path).exists()
+    except OSError:
+        return False
+
+
+def _code_points(err: UnicodeEncodeError) -> tuple[str, int]:
+    """A lone surrogate as ``<U+D800>``: ``<`` and ``>`` can't be in a
+    Windows file name, so the text names no other path (a backslash escape
+    reads as a folder and a file)."""
+    bad = err.object[err.start : err.end]
+    return "".join(f"<U+{ord(c):04X}>" for c in bad), err.end
+
+
+codecs.register_error("wintools-code-points", _code_points)
+
+
+def _one_line(text: str) -> str:
+    """``text`` with every character that can end a line (``str.splitlines``
+    breaks at control and separator characters) shown as its escape, and one
+    that can't be written as UTF-8 as its code point."""
+    import unicodedata
+
+    def shown(c: str) -> str:
+        kind = unicodedata.category(c)
+        if kind == "Cs":
+            return f"<U+{ord(c):04X}>"
+        if kind in ("Cc", "Zl", "Zp"):
+            return c.encode("unicode_escape").decode("ascii")
+        return c
+
+    return "".join(shown(c) for c in text)
+
+
+def _utf8(value):
+    """``value`` with every string encodable as UTF-8 (a file name that isn't
+    shows each undecodable character as its code point), so the response can
+    be sent."""
+    if isinstance(value, str):
+        return value.encode("utf-8", "wintools-code-points").decode("utf-8")
+    if isinstance(value, dict):
+        return {_utf8(k): _utf8(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_utf8(v) for v in value]
+    return value
+
+
+def run_limiter(limiter: list) -> anyio.CapacityLimiter:
+    """The server's CapacityLimiter(1), made on first use (in its loop)."""
+    if not limiter:
+        limiter.append(anyio.CapacityLimiter(1))
+    return limiter[0]
+
+
+def _pinned_run(fn, args, kwargs, pin):
+    from wintools_mcp.config import pinned_case
+
+    with pinned_case(pin):  # the case active as the run started is the run's
+        return fn(*args, **kwargs)
+
+
+def _job_run(fn, args, kwargs, pin, run_id: str, began):
+    """A job's tool body, in its worker thread: the case pinned when it was
+    asked for, and the run id as its audit id."""
+    from wintools_mcp.config import pinned_case
+
+    with pinned_case(pin):
+        token = jobs.RUN_ID.set(run_id)
+        try:
+            began()
+            return fn(*args, **kwargs)
+        finally:
+            jobs.RUN_ID.reset(token)
+
+
+async def outlast_cancel(func):
+    """``func`` in a worker thread. A cancelled caller still waits for the
+    thread to end before the cancel goes on, so the limits it holds are let go
+    only then: anyio's thread call outlasts an anyio cancel but not a direct
+    Task.cancel()."""
+    worker = asyncio.ensure_future(anyio.to_thread.run_sync(func))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        with anyio.CancelScope(shield=True):
+            while not worker.done():
+                try:
+                    await asyncio.wait({worker})
+                except asyncio.CancelledError:  # cancelled again: keep waiting
+                    pass
+        if not worker.cancelled():
+            worker.exception()  # the cancel is what the caller gets
+        raise
+
+
+def offload(fn, limiter: list):
+    """A sync tool runs in a worker thread, one at a time (``limiter`` holds
+    the server's CapacityLimiter(1)), so the event loop keeps answering pings
+    and queues the next call while a tool runs for minutes. The run keeps
+    the case active when it starts: its pin is taken on the loop, once the
+    run holds the limiter and before its thread starts. An async tool is left
+    as it is."""
+    if inspect.iscoroutinefunction(fn):
+        return fn
+
+    @functools.wraps(fn)
+    async def run(*args, **kwargs):
+        from wintools_mcp.config import snapshot
+
+        async with run_limiter(limiter):  # held until the thread ends
+            pin = snapshot()
+            return await outlast_cancel(
+                functools.partial(_pinned_run, fn, args, kwargs, pin)
+            )
+
+    return run
+
+
 def create_server(config: WintoolsConfig | None = None) -> FastMCP:
     """Create and configure the wintools MCP server with all tools."""
     if config is None:
         config = get_config()
 
     server = FastMCP("wintools-mcp", instructions=_INSTRUCTIONS)
+    one_at_a_time: list = []  # the server's limiter: tools run one at a time
+    server.one_at_a_time = one_at_a_time  # an SMB update waits on it too
+
+    def tool(fn):  # every tool: registered, and offloaded when sync
+        return server.tool()(offload(fn, one_at_a_time))
+
     audit = AuditWriter(mcp_name="wintools-mcp", audit_dir=config.audit_dir or None)
 
-    # --- Discovery ---
+    def job_tool(fn):
+        """A tool whose runs can be long: in an active case it runs as a job
+        (jobs.py), answered within jobs.WAIT_SECONDS and polled after with
+        get_windows_run. Without a case it runs as any tool does."""
+        as_any_tool = offload(fn, one_at_a_time)
+
+        @functools.wraps(fn)
+        async def run(*args, **kwargs):
+            from wintools_mcp.config import snapshot
+            from wintools_mcp.output import to_share_relative
+
+            cfg = get_config()
+            if not cfg.case_dir:
+                return await as_any_tool(*args, **kwargs)
+            # on the loop, as the call comes in: the run's case, where its op
+            # folder and state file are
+            pin = snapshot()
+            run_id = audit._next_audit_id()
+            op_folder = to_share_relative(
+                str(Path(cfg.case_dir) / "extractions" / run_id), cfg.share_root
+            )
+
+            async def work(began):
+                return await anyio.to_thread.run_sync(
+                    functools.partial(_job_run, fn, args, kwargs, pin, run_id, began),
+                    limiter=run_limiter(one_at_a_time),
+                )
+
+            return await jobs.start(fn.__name__, run_id, op_folder, work)
+
+        return server.tool()(run)
+
     @server.tool()
+    async def get_windows_run(run_id: str, wait: int = 30) -> dict:
+        """The result of a long run_windows_command or batch_scan (the run_id
+        its reply named): waits up to ``wait`` seconds (at most about 60), then
+        gives the reply, or whether it is queued, running, stopped or failed,
+        or that wintools has no record of it (it may have restarted, or let
+        the reply go after newer runs finished). Poll it
+        every 30 seconds until the run is done."""
+        return await jobs.poll(run_id, float(wait))
+
+    # --- Discovery ---
+    @tool
     def scan_tools() -> dict:
         """Scan for all cataloged forensic tools. Reports availability and install guidance."""
         from wintools_mcp.inventory import scan_tools as _scan
@@ -71,7 +268,7 @@ def create_server(config: WintoolsConfig | None = None) -> FastMCP:
         audit.log(tool="scan_tools", params={}, result_summary=result["summary"])
         return result
 
-    @server.tool()
+    @tool
     def list_windows_tools(category: str = "") -> dict:
         """List forensic tools available on this Windows system."""
         try:
@@ -87,7 +284,7 @@ def create_server(config: WintoolsConfig | None = None) -> FastMCP:
         except Exception as e:
             return {"error": f"Discovery failed: {e}"}
 
-    @server.tool()
+    @tool
     def list_missing_windows_tools() -> dict:
         """List Windows tools that are not installed, with installation guidance."""
         try:
@@ -103,7 +300,7 @@ def create_server(config: WintoolsConfig | None = None) -> FastMCP:
         except Exception as e:
             return {"error": f"Discovery failed: {e}"}
 
-    @server.tool()
+    @tool
     def check_windows_tools(tool_names: list[str] | None = None) -> dict:
         """Check which Windows tools are installed and available."""
         try:
@@ -113,20 +310,23 @@ def create_server(config: WintoolsConfig | None = None) -> FastMCP:
         except Exception as e:
             return {"error": f"Tool check failed: {e}"}
 
-    @server.tool()
+    @tool
     def get_windows_tool_help(tool_name: str) -> dict:
         """Get usage information, flags, and caveats for a specific Windows tool."""
         from wintools_mcp.tools.discovery import get_tool_help as _help
 
         result = _help(tool_name)
+        summary = {k: v for k, v in result.items() if k != "help"}  # no help text
+        if "help" in result:
+            summary["help_chars"] = len(result["help"])
         audit.log(
             tool="get_windows_tool_help",
             params={"tool_name": tool_name},
-            result_summary=result,
+            result_summary=summary,
         )
         return result
 
-    @server.tool()
+    @tool
     def suggest_windows_tools(artifact_type: str, question: str = "") -> dict:
         """Suggest Windows tools for analyzing a specific artifact type."""
         from wintools_mcp.tools.discovery import suggest_tools as _suggest
@@ -140,7 +340,7 @@ def create_server(config: WintoolsConfig | None = None) -> FastMCP:
         return result
 
     # --- Share Info ---
-    @server.tool()
+    @tool
     def get_share_info() -> dict:
         """Get SMB share paths for evidence access from SIFT.
 
@@ -160,18 +360,24 @@ def create_server(config: WintoolsConfig | None = None) -> FastMCP:
         return result
 
     # --- KAPE Discovery ---
-    @server.tool()
-    def list_kape_targets(list_type: str = "targets") -> dict:
-        """List available KAPE targets or modules in structured categories.
+    @tool
+    def list_kape_targets(list_type: str = "modules") -> dict:
+        """List the KAPE modules installed, in structured categories.
 
-        KAPE is for PARSING already-collected evidence in the case directory,
-        NOT for live collection from target systems.
+        wintools runs KAPE modules over files already collected into the
+        case. Targets (collection from a drive) aren't run, so aren't listed.
 
         Args:
-            list_type: "targets" or "modules" (default: targets)
+            list_type: "modules" (the only listing)
         """
         import shutil
         import subprocess
+
+        if list_type != "modules":
+            return {
+                "error": "Only KAPE modules are listed: wintools runs modules over "
+                "files already in the case, and doesn't run targets (collection)"
+            }
 
         kape_path = shutil.which("kape") or shutil.which("kape.exe")
         if not kape_path:
@@ -179,7 +385,7 @@ def create_server(config: WintoolsConfig | None = None) -> FastMCP:
                 "error": "KAPE not installed. Download from https://www.kroll.com/kape"
             }
 
-        flag = "--tlist" if list_type == "targets" else "--mlist"
+        flag = "--mlist"
         try:
             result = subprocess.run(
                 [kape_path, flag],
@@ -210,12 +416,13 @@ def create_server(config: WintoolsConfig | None = None) -> FastMCP:
             "type": list_type,
             "categories": summary,
             "total": sum(summary.values()),
-            "note": "KAPE parses evidence already in the case directory. NOT for live collection.",
+            "note": "KAPE modules run over files already in the case. A module "
+            "that itself collects live data isn't refused: don't run one.",
             "drill_down": "Pass a category name to see individual entries (not yet implemented).",
         }
 
     # --- Batch Execution ---
-    @server.tool()
+    @job_tool
     def batch_scan(
         tool: str,
         directory: str,
@@ -235,15 +442,30 @@ def create_server(config: WintoolsConfig | None = None) -> FastMCP:
         import fnmatch
         import os
         import time as _time
+        from pathlib import Path
 
+        from wintools_mcp import operation
+        from wintools_mcp.output import to_share_relative
+        from wintools_mcp.scope import refusal
         from wintools_mcp.security import validate_input_path
+        from wintools_mcp.share_guard import ShareRefused, before_write
+        from wintools_mcp.tools.generic import _make_dir, _new_folder
         from wintools_mcp.tools.generic import run_command as _run
+
+        # Another system's folder is never touched, and the tool is checked
+        # as each file's run will be
+        cfg = get_config()
+        why = refusal([tool, directory], cfg.case_dir, cfg.share_root)
+        if why:
+            return {"error": why}
 
         # Validate directory against blocked paths
         try:
             validate_input_path(directory)
         except ValueError as e:
             return {"error": str(e)}
+        if max_files < 1:
+            return {"error": f"max_files must be at least 1 (got {max_files})"}
 
         # Safety caps
         tool_lower = tool.lower()
@@ -252,60 +474,219 @@ def create_server(config: WintoolsConfig | None = None) -> FastMCP:
         else:
             max_files = min(max_files, 500)
 
-        # Collect files
+        # Collect files: every matching file is counted, the first max_files run
         try:
             all_files = []
+            matching = subfolders = 0
+            # an entry whose type can't be read is an error of its own
+            unread: list[str] = []
             for entry in os.scandir(directory):
-                if not entry.is_file():
+                try:
+                    if not entry.is_file():
+                        subfolders += entry.is_dir()  # not recursive: counted, said
+                        continue
+                except OSError as e:
+                    unread.append(f"{entry.path}: {e}")
                     continue
                 if filter_pattern and not fnmatch.fnmatch(entry.name, filter_pattern):
                     continue
-                all_files.append(entry.path)
-                if len(all_files) >= max_files:
-                    break
+                matching += 1
+                if len(all_files) < max_files:
+                    all_files.append(entry.path)
         except OSError as e:
             return {"error": f"Cannot scan directory: {e}"}
 
-        if not all_files:
-            return {"error": f"No files matching '{filter_pattern}' in {directory}"}
+        plural = "s" if subfolders != 1 else ""
+        left = f"{subfolders} subfolder{plural} not scanned" if subfolders else ""
+        if not all_files:  # still names what it couldn't read, and what it left
+            empty = {"error": f"No files matching '{filter_pattern}' in {directory}"}
+            if unread:
+                empty["errors"] = unread
+            if left:
+                empty["note"] = left
+            return _utf8(empty)
+        # a catalog name runs its binary, as run_windows_command does
+        td = get_tool_def(tool)
+        binary = td.binary if td and td.exec_type != "script" else tool
 
+        audit_id = jobs.RUN_ID.get() or audit._next_audit_id()  # a job's: its run id
+        # A row and an input for every file the tool was started on, an
+        # error included; each input hashed just before its own run
         results = []
-        errors = []
+        inputs = []
+        errors = list(unread)
+        refused = False
+        eula_note = ""  # one per batch: the tool is the same for every file
+        version: dict = {}  # and so is the file that runs it
         start = _time.monotonic()
         for i, filepath in enumerate(all_files):
             if _time.monotonic() - start > timeout:
                 errors.append(f"Timeout after {i} files")
                 break
+            row = {
+                "file": filepath,
+                "exit_code": None,
+                "stdout_bytes": 0,
+                "preview": "",
+            }
+            record = None
+            # One file: checked, hashed, run. Whatever fails, it is recorded
+            # as attempted with its error (and no hash if it failed before
+            # hashing), and the batch goes on
             try:
+                # A name resolving into a blocked folder is never read, and
+                # what it resolves to isn't recorded
+                try:
+                    validate_input_path(filepath)
+                except ValueError:
+                    raise ValueError(
+                        f"Access denied: {filepath} resolves into a blocked folder"
+                    ) from None
+                try:
+                    record = operation.file_record(
+                        Path(filepath).resolve(), cfg.share_root
+                    )
+                except OSError as e:  # unread, but the tool may still read it
+                    record = {"path": filepath, "error": e.strerror or str(e)}
                 r = _run(
-                    [tool, filepath], purpose=f"batch scan {i + 1}/{len(all_files)}"
+                    [binary, filepath], purpose=f"batch scan {i + 1}/{len(all_files)}"
                 )
-                results.append(
-                    {
-                        "file": filepath,
-                        "exit_code": r.get("exit_code"),
-                        "stdout_bytes": r.get("stdout_total_bytes", 0),
-                        "preview": (r.get("stdout") or "")[:500],
-                    }
-                )
+                row["exit_code"] = r.get("exit_code")
+                version = version or versions.tool_version(r.get("tool_path"), td)
+                eula_note = eula_note or r.get("eula_note", "")
+                if r.get("eula_screen"):  # not a result
+                    row["error"] = r["eula_screen"]
+                    errors.append(f"{filepath}: {r['eula_screen']}")
+                row["stdout_bytes"] = r.get("stdout_total_bytes", 0)
+                row["preview"] = (r.get("stdout") or "")[:500]
+            except ShareRefused as e:  # every file after it would be refused too
+                errors.append(str(e))
+                refused = True
+                break
             except Exception as e:
                 errors.append(f"{filepath}: {e}")
+                row["error"] = str(e)
+            results.append(row)
+            inputs.append(record or {"path": filepath, "error": row["error"]})
 
+        exit_codes: dict[str, int] = {}
+        for row in results:
+            key = "error" if "error" in row else str(row["exit_code"])
+            exit_codes[key] = exit_codes.get(key, 0) + 1
+        capped = matching > len(all_files)
+        note = f"Scanned {len(results)} of {matching} matching files"
+        if capped:
+            note += f" (cap {max_files}; {matching - len(all_files)} not scanned)"
+        if left:
+            note += f", {left}"
+        if errors:
+            note += f", {len(errors)} errors"
         elapsed = _time.monotonic() - start
-        return {
+        response = {
             "tool": tool,
             "directory": directory,
             "files_processed": len(results),
-            "files_total": len(all_files),
+            "files_total": matching,
+            "capped": capped,
+            "exit_codes": exit_codes,
             "errors": errors,
             "elapsed_seconds": round(elapsed, 1),
-            "results": results[:20],  # first 20 inline, rest in saved output
-            "note": f"Processed {len(results)}/{len(all_files)} files"
-            + (f", {len(errors)} errors" if errors else ""),
+            "results": results[:20],
         }
+        if eula_note:
+            response["eula_note"] = eula_note
+        response.update(version)
+        if not results or refused:  # nothing ran, or the share isn't the case's
+            response["note"] = note
+            return _utf8(response)
+
+        # Every row, in a file in the call's own folder. A header starts at
+        # column 0 and every preview line is indented, so evidence content
+        # can't make a line that reads as a row
+        op_dir = ""
+        outputs: list[dict] = []
+        if cfg.case_dir:
+            try:
+                before_write()
+                folder = str(Path(cfg.case_dir) / "extractions")
+                error = _make_dir(folder)
+                if error:
+                    raise OSError(error)
+                op_dir = _new_folder(str(Path(folder) / audit_id))
+                response["op_folder"] = to_share_relative(op_dir, cfg.share_root)
+                out = Path(op_dir) / "batch_scan_results.txt"
+                with open(
+                    out,
+                    "w",
+                    encoding="utf-8",
+                    errors="wintools-code-points",
+                    newline="",
+                ) as f:
+                    for row in results:
+                        code = "error" if "error" in row else row["exit_code"]
+                        f.write(
+                            f"== {_one_line(row['file'])} | exit {code} | "
+                            f"{row['stdout_bytes']} stdout bytes\n"
+                        )
+                        text = row.get("error") or row.get("preview") or ""
+                        for line in text.splitlines():
+                            f.write(f"  | {line}\n")
+                outputs.append(operation.file_record(out, cfg.share_root))
+                response["results_file"] = outputs[0]["share_path"]
+                note += ". Every row is in results_file"
+            except (OSError, ShareRefused) as e:
+                response.setdefault("warnings", []).append(
+                    f"Results file not written: {e}"
+                )
+        if not outputs and len(results) > 20:
+            why = "No results file" if cfg.case_dir else "No case"
+            note += f". {why}: rows past the first 20 were not kept"
+        response["note"] = (
+            note + ". Before citing a file in a finding, re-run it with "
+            "run_windows_command"
+        )
+
+        # One audit entry for the call: every file started on is an input
+        extra: dict = {"inputs": inputs}
+        if op_dir:
+            extra["op_folder"] = response["op_folder"]
+            extra["outputs"] = outputs
+        logged = audit.log(
+            tool="batch_scan",
+            params={
+                "tool": tool,
+                "directory": directory,
+                "filter_pattern": filter_pattern,
+                "max_files": max_files,
+            },
+            result_summary={
+                "files_total": matching,
+                "files_processed": len(results),
+                "capped": capped,
+                "exit_codes": exit_codes,
+                "errors": errors,
+                "output_file": outputs[0]["share_path"] if outputs else "",
+                "output_sha256": outputs[0].get("sha256", "") if outputs else "",
+                **({"eula_note": eula_note} if eula_note else {}),
+                **version,
+            },
+            audit_id=audit_id,
+            elapsed_ms=elapsed * 1000,
+            extra=extra,
+        )
+        if logged:
+            response["audit_id"] = audit_id
+        else:
+            from wintools_mcp.audit import share_error
+
+            response.setdefault("warnings", []).append(
+                "Audit trail unavailable -- execution not logged"
+                + (f" ({share_error()})" if share_error() else "")
+            )
+        return _utf8(response)
 
     # --- Generic Execution ---
-    @server.tool()
+    @job_tool
     def run_windows_command(
         command: list[str],
         purpose: str,
@@ -316,98 +697,244 @@ def create_server(config: WintoolsConfig | None = None) -> FastMCP:
         """Execute a catalog-approved forensic tool. Rejects unknown and denylisted binaries.
 
         Args:
-            command: Command as list of strings.
+            command: Command as list of strings. Name a case file by its
+                full path (get_share_info's case_dir): a relative path is
+                read from the run's own new folder in extractions.
             purpose: Why this command is being run (audit trail).
             timeout: Override timeout in seconds (0 = default).
             save_output: Save stdout/stderr to files with SHA-256 hashes.
             input_files: Files this command reads. Server auto-detects
                 as backup for cataloged tools.
         """
-        import hashlib
-
         _validate_str_length(purpose, "purpose", _MAX_TEXT)
         if command:
             for i, arg in enumerate(command):
                 _validate_str_length(arg, f"command[{i}]", _MAX_CMD_ARG)
+            # A tool named by its catalog name runs as its binary (strings is
+            # strings64.exe); a script keeps its name, which finds the script
+            named = get_tool_def(command[0])
+            if (
+                named
+                and named.exec_type != "script"
+                and command[0]
+                .replace("\\", "/")
+                .rsplit("/", 1)[-1]
+                .lower()
+                .removesuffix(".exe")
+                != named.binary.lower().removesuffix(".exe")
+            ):
+                command = [named.binary, *command[1:]]
         from pathlib import Path
 
         from wintools_mcp.tools.generic import run_command as _run
 
         start = time.monotonic()
-        audit_id = audit._next_audit_id()
+        audit_id = jobs.RUN_ID.get() or audit._next_audit_id()  # a job's: its run id
 
-        # Detect input files: LLM-first, catalog-backup, parsed-fallback
+        from wintools_mcp import operation
+        from wintools_mcp.output import to_share_relative
+        from wintools_mcp.tools.generic import OUTPUT_FLAGS, free_folder
+
+        cfg = get_config()
+        # A run in a case gets its own new folder in the case, named by its
+        # audit id; named now, so a relative input is read from that folder
+        op_dir = (
+            free_folder(str(Path(cfg.case_dir) / "extractions" / audit_id))
+            if cfg.case_dir
+            else None
+        )
+
         binary = Path(command[0]).name if command else ""
         td = get_tool_def(binary)
-        detection_method = ""
-        detected_inputs: list[str] = []
 
-        if input_files:
-            detected_inputs = input_files
-            detection_method = "llm"
-        elif td and td.input_flag:
-            try:
-                idx = command.index(td.input_flag)
-                if idx + 1 < len(command):
-                    detected_inputs = [command[idx + 1]]
-                    detection_method = "catalog"
-            except ValueError:
-                pass
-        if not detected_inputs and not detection_method:
-            for token in command[1:]:
-                if token.startswith("-"):
-                    continue
-                p = Path(token)
-                if p.is_file():
-                    detected_inputs.append(str(p))
-            if detected_inputs:
+        def refused(why: str, suggestions: list[str]) -> dict:
+            """Nothing runs: the refusal is recorded, and answered loudly."""
+            audit.log(
+                tool="run_windows_command",
+                params={"command": command, "purpose": purpose},
+                result_summary={"error": why},
+                audit_id=audit_id,
+                elapsed_ms=(time.monotonic() - start) * 1000,
+            )
+            return _utf8({"success": False, "error": why, "suggestions": suggestions})
+
+        # Before any path is looked at: another system's is never touched
+        from wintools_mcp.scope import refusal
+
+        why = refusal(
+            command or [""], cfg.case_dir, cfg.share_root, op_dir, input_files
+        )
+        if why:
+            return refused(why, [])
+
+        # Inputs: the server's own reading of the command. One the caller
+        # lists that the reading didn't find is recorded as declared.
+        def where(path: str) -> str:
+            """A path as the tool reads it: a relative one from its op folder."""
+            if op_dir and not Path(path).is_absolute():
+                return str(Path(op_dir) / path)
+            return path
+
+        detection_method = ""
+        parsed: list[str] = []
+        if td and td.input_flag and td.input_flag in command:
+            idx = command.index(td.input_flag)
+            if idx + 1 < len(command):
+                parsed = [where(command[idx + 1])]
+                detection_method = "catalog"
+        if not parsed:
+            parsed = [
+                where(t)
+                for t in command[1:]
+                if not t.startswith("-") and Path(where(t)).is_file()
+            ]
+            if parsed:
                 detection_method = "parsed"
-            elif td and not td.input_flag:
-                detection_method = ""
-            else:
+            elif not (td and not td.input_flag):
                 detection_method = "none"
+        found = {_real(p) for p in parsed}
+        declared = [where(p) for p in input_files or [] if _real(where(p)) not in found]
+
+        # What the command writes: an output flag's value. Not there yet, and
+        # never refused
+        out_flags = set(OUTPUT_FLAGS)
+        if td and td.output_flag:
+            out_flags.add(td.output_flag.lower())
+        writes = {
+            command[i + 1]
+            for i in range(1, len(command) - 1)
+            if command[i].lower() in out_flags
+        }
+
+        # A path on the share the command names that the share doesn't show,
+        # and so no input was found for, is never run on: the tool would find
+        # nothing and report success
+        for t in command[1:]:
+            if (
+                t not in writes
+                and where(t) not in parsed
+                and Path(t).is_absolute()
+                and _in_share(t, cfg.share_root)
+                and not _seen(t)
+            ):
+                return refused(
+                    f"Can't see {t} over the share. A link to a file outside the "
+                    "case isn't followed over the share.",
+                    [
+                        "Copy the file into the case first, then run the tool on the copy"
+                    ],
+                )
+
+        # A relative path is read from the run's own new folder. One that
+        # isn't there but is in the case folder was meant from the case: the
+        # tool would find nothing and report success
+        if op_dir:
+            for t in command[1:]:
+                if t.startswith("-") or t in writes or Path(t).is_absolute():
+                    continue
+                in_case = str(Path(cfg.case_dir) / t)
+                if not _seen(where(t)) and _seen(in_case):
+                    return refused(
+                        f"{t} is read from this run's own folder "
+                        f"({to_share_relative(op_dir, cfg.share_root)}), and it "
+                        f"isn't there. The case has it at {in_case}",
+                        [f"Give the full path: {in_case}"],
+                    )
 
         # Validate input files are accessible
-        for fpath in detected_inputs:
+        for fpath in [*parsed, *declared]:
             p = Path(fpath)
             if not p.exists():
-                return {
-                    "success": False,
-                    "error": f"Evidence path not accessible: {fpath}",
-                    "suggestions": [
+                return refused(
+                    f"Evidence path not accessible: {fpath}",
+                    [
                         "Verify the SMB share is mounted and the case is activated",
                         "If evidence is inside a VHDX/E01 mount, it needs to be "
                         "staged to the case extractions directory first",
                     ],
-                }
+                )
 
-        # Hash input files (chunked, 1GB cap)
-        input_hashes: dict[str, str] = {}
-        for fpath in detected_inputs:
+        def path_record(fpath: str, how: str) -> dict:
+            p = Path(fpath)
             try:
-                p = Path(fpath).resolve()
+                p = p.resolve()
                 if p.is_file():
-                    if p.stat().st_size > 1_000_000_000:
-                        input_hashes[str(p)] = "skipped:too_large"
-                    else:
-                        h = hashlib.sha256()
-                        with open(p, "rb") as hf:
-                            for chunk in iter(lambda: hf.read(65536), b""):
-                                h.update(chunk)
-                        input_hashes[str(p)] = h.hexdigest()
-            except OSError:
-                continue
+                    record = operation.file_record(p, cfg.share_root)
+                else:  # a folder is recorded without a hash
+                    rel = to_share_relative(str(p), cfg.share_root)
+                    record = {
+                        "path": str(p),
+                        "share_path": rel,
+                        "sift_path": rel.lstrip("/"),
+                        "folder": True,
+                    }
+            except OSError as e:
+                record = {"path": str(p), "error": e.strerror or str(e)}
+            if how:
+                record["found"] = how
+            return record
+
+        inputs = [path_record(p, detection_method or "parsed") for p in parsed]
+        inputs += [path_record(p, "declared") for p in declared]
+        # A tool given a copy of its input (generic) gets the companions
+        # SQLite reads with it, as they are now: recorded, then copied
+        companions = []
+        if op_dir and td and td.local_work_folder and detection_method == "catalog":
+            db = inputs[0]["path"]
+            sides = [db + s for s in ("-wal", "-shm", "-journal")]
+            companions = [path_record(s, "") for s in sides if Path(s).exists()]
+            if companions:
+                inputs[0]["companions"] = companions
+        # Kept for today's readers: the parsed input files and their hashes
+        input_hashes = {
+            r["path"]: r.get("sha256") or "pending"
+            for r in inputs
+            if r.get("found") != "declared" and "size" in r
+        }
+
+        # Folders named by a user-given output flag: what's new there is output
+        watched = {
+            command[i + 1]: operation.listing(command[i + 1])
+            for i in range(1, len(command) - 1)
+            if command[i].lower() in out_flags and Path(command[i + 1]).is_absolute()
+        }
 
         try:
             exec_result = _run(
                 command,
                 purpose=purpose,
-                timeout=timeout or None,
+                # the catalog's own limit for a long tool (KAPE: 1800 s), not the default
+                timeout=timeout or (td.timeout_seconds if td else 0) or None,
                 save_output=save_output,
+                op_dir=op_dir,
+                companions=[c["path"] for c in companions],
             )
             elapsed = time.monotonic() - start
 
             fk_name = td.knowledge_name if td else binary
+            effective = exec_result.get("command") or command
+            op_dir = exec_result.get("op_dir") or op_dir  # the folder made
+
+            # Outputs: every file in the op folder, and what's new under a
+            # user-given output flag
+            outputs: list[dict] = []
+            if op_dir:
+                paths: list[str] = []
+                # A folder that can't be listed is recorded with the run, never instead of it
+                for target, before in [(op_dir, {}), *watched.items()]:
+                    try:
+                        paths += operation.written(before, target)
+                    except OSError as e:
+                        outputs.append({"path": target, "error": e.strerror or str(e)})
+                for fpath in sorted(set(paths)):
+                    outputs.append(path_record(fpath, ""))
+            tool_path = exec_result.get("tool_path")
+            try:
+                settings = operation.settings_record(
+                    tool_path, td.settings_paths if td else [], op_dir or ""
+                )
+            except OSError as e:
+                settings = [{"path": str(tool_path), "error": e.strerror or str(e)}]
 
             # Use parsed preview for large output, raw result for small
             if exec_result.get("_parsed"):
@@ -418,8 +945,61 @@ def create_server(config: WintoolsConfig | None = None) -> FastMCP:
                 resp_format = exec_result.get("_output_format", "text")
 
             exit_code = exec_result["exit_code"]
-            success = td.is_success(exit_code) if td else exit_code == 0
-            exit_code_meaning = td.exit_code_meanings.get(exit_code) if td else None
+            version = versions.tool_version(tool_path, td)  # the file that ran
+            eula = exec_result.get("eula_screen")  # the tool didn't run: no result
+            stopped = (  # wintools stopped it: its exit code is no result either
+                f"{binary} was stopped by wintools at its {exec_result['terminated']}: "
+                "the exit code is the stop's, not the tool's"
+                if exec_result.get("terminated")
+                else ""
+            )
+            # The run completed: it started, wintools didn't stop it, and no
+            # EULA screen took its place. What its exit code means differs by
+            # tool and version: the reply gives the bare code and the output
+            # A tool that matched no file, with no input read, has no result
+            # even with exit code 0 (strings)
+            no_match = ""
+            if not parsed and "No matching files were found." in (
+                exec_result.get("stderr") or ""
+            ):
+                folder = (
+                    to_share_relative(op_dir, cfg.share_root)
+                    if op_dir
+                    else "the tool's working folder"
+                )
+                no_match = (
+                    f"{binary} found no file to read, and no input was read. A "
+                    f"relative path is read from this run's own folder ({folder}): "
+                    "give the full path, from get_share_info's case_dir"
+                )
+            # A tool whose result is a file, in a case, that wrote none has no
+            # result, whatever its exit code: what it printed says why
+            saved = [exec_result.get(k) for k in ("output_file", "stderr_file")]
+            try:  # a saved file's path that can't be resolved: as before
+                saved = {str(Path(p).resolve()) for p in saved if p}
+            except OSError:
+                saved = None
+            if (
+                saved is not None
+                and op_dir
+                and td
+                and td.output_flag
+                and not eula
+                and not stopped
+                and all(o["path"] in saved for o in outputs)
+            ):
+                out = exec_result.get("stdout") or exec_result.get("stdout_ends") or ""
+                out += exec_result.get("stderr") or ""
+                if len(out) > 2000:
+                    out = out[:1000] + " … " + out[-1000:]
+                where = ", ".join(
+                    to_share_relative(f, cfg.share_root) for f in watched or [op_dir]
+                )
+                no_match = (
+                    f"{binary} wrote no file to {where} (exit code {exec_result['exit_code']}). "
+                    f"What it printed: {out}"
+                )
+            success = not eula and not stopped and not no_match
 
             response = build_response(
                 tool_name="run_windows_command",
@@ -429,8 +1009,10 @@ def create_server(config: WintoolsConfig | None = None) -> FastMCP:
                 output_format=resp_format,
                 elapsed_seconds=elapsed,
                 exit_code=exit_code,
-                exit_code_meaning=exit_code_meaning,
                 command=command,
+                tool_version=version,
+                error=eula or stopped or no_match,
+                tool_ran=not eula,
                 fk_tool_name=fk_name,
                 extractions=exec_result.get("extractions"),
                 output_files=[
@@ -443,6 +1025,11 @@ def create_server(config: WintoolsConfig | None = None) -> FastMCP:
                 else None,
             )
 
+            if stopped:  # the same key and value on sift: why Valhuntir stopped it
+                response["stopped"] = "output limit"
+            if exec_result.get("stop_note"):  # its tree may not have ended
+                response["stop_note"] = exec_result["stop_note"]
+
             # Add full output metadata if file was saved
             if exec_result.get("output_file"):
                 response["full_output_path"] = exec_result["output_file"]
@@ -450,25 +1037,56 @@ def create_server(config: WintoolsConfig | None = None) -> FastMCP:
                 response["full_output_bytes"] = exec_result.get("stdout_total_bytes")
             if exec_result.get("csv_output_dir"):
                 response["csv_output_dir"] = exec_result["csv_output_dir"]
+            if op_dir:
+                response["op_folder"] = to_share_relative(op_dir, cfg.share_root)
+                response["outputs"] = outputs
+            response["inputs"] = inputs
+            eula_note = exec_result.get("eula_note", "")
+            if eula_note:
+                response["eula_note"] = eula_note
+
+            extra = {
+                "requested_command": command,
+                "inputs": inputs,
+                "tool_path": tool_path or "",
+                "tool_sha256": operation.tool_sha256(tool_path),
+            }
+            if exec_result.get("copy_note"):
+                response["copy_note"] = extra["copy_note"] = exec_result["copy_note"]
+            if settings:
+                extra["settings"] = settings
+            if op_dir:
+                extra["op_folder"] = response["op_folder"]
+                extra["outputs"] = outputs
             logged = audit.log(
                 tool="run_windows_command",
-                params={"command": command, "purpose": purpose},
+                params={"command": effective, "purpose": purpose},
                 result_summary={
                     "exit_code": exec_result["exit_code"],
                     "output_file": exec_result.get("output_file", ""),
                     "output_sha256": exec_result.get("output_sha256", ""),
+                    "output_sha256_scope": exec_result.get("output_sha256_scope", ""),
+                    "stdout_encoding": exec_result.get("stdout_encoding", ""),
                     "stdout_bytes": exec_result.get("stdout_total_bytes", 0),
                     "stdout_head": (exec_result.get("stdout") or "")[:500],
+                    **({"error": eula or stopped or no_match} if not success else {}),
+                    **({"stopped": "output limit"} if stopped else {}),
+                    **version,
+                    **({"eula_note": eula_note} if eula_note else {}),
                 },
                 audit_id=audit_id,
                 elapsed_ms=elapsed * 1000,
-                input_files=list(input_hashes.keys()) if input_hashes else None,
-                input_sha256s=list(input_hashes.values()) if input_hashes else None,
+                input_files=list(input_hashes) or None,
+                input_sha256s=list(input_hashes.values()) or None,
                 input_detection_method=detection_method,
+                extra=extra,
             )
             if not logged:
+                from wintools_mcp.audit import share_error
+
                 response.setdefault("warnings", []).append(
                     "Audit trail unavailable -- execution not logged"
+                    + (f" ({share_error()})" if share_error() else "")
                 )
             # Warn if save_output requested but no case dir
             if save_output and not config.case_dir:
@@ -478,12 +1096,14 @@ def create_server(config: WintoolsConfig | None = None) -> FastMCP:
             # Surface save errors from executor
             if exec_result.get("save_error"):
                 response.setdefault("warnings", []).append(exec_result["save_error"])
+            if exec_result.get("work_left"):
+                response.setdefault("warnings", []).append(exec_result["work_left"])
             if detection_method == "none":
                 response["input_files_warning"] = (
                     "Could not detect input files — pass input_files parameter "
                     "for provenance chain linking."
                 )
-            return response
+            return _utf8(response)
 
         except (WintoolsError, ValueError) as e:
             elapsed = time.monotonic() - start
@@ -494,14 +1114,17 @@ def create_server(config: WintoolsConfig | None = None) -> FastMCP:
                 audit_id=audit_id,
                 error=str(e),
             )
+            summary = {"error": str(e)}
+            if isinstance(e, ExecutionTimeoutError):  # Valhuntir's deadline ended it
+                response["stopped"] = summary["stopped"] = "timeout"
             audit.log(
                 tool="run_windows_command",
                 params={"command": command, "purpose": purpose},
-                result_summary={"error": str(e)},
+                result_summary=summary,
                 audit_id=audit_id,
                 elapsed_ms=elapsed * 1000,
             )
-            return response
+            return _utf8(response)
         except Exception as e:
             elapsed = time.monotonic() - start
             logger.error(
@@ -524,7 +1147,7 @@ def create_server(config: WintoolsConfig | None = None) -> FastMCP:
                 audit_id=audit_id,
                 elapsed_ms=elapsed * 1000,
             )
-            return response
+            return _utf8(response)
 
     # Per-tool wrappers removed in FU-3 consolidation.
     # All tool execution goes through run_windows_command() which validates

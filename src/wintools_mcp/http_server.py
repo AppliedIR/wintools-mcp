@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hmac
 import json
@@ -17,7 +18,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from wintools_mcp.audit import AuditWriter
-from wintools_mcp.config import WintoolsConfig, get_config
+from wintools_mcp.config import WintoolsConfig, get_config, pinned_case, snapshot
 from wintools_mcp.server import create_server
 
 _control_audit = AuditWriter(mcp_name="wintools-mcp")
@@ -133,7 +134,7 @@ def _extract_bearer_token(scope: dict) -> str | None:
 
 
 async def health(request: Request) -> JSONResponse:
-    from wintools_mcp.smb import is_smb_session_ok
+    from wintools_mcp.smb import smb_session_state
 
     fk_available = False
     try:
@@ -142,17 +143,26 @@ async def health(request: Request) -> JSONResponse:
         fk_available = True
     except ImportError:
         pass
+    from wintools_mcp.audit import share_error
+
     cfg = get_config()
-    return JSONResponse(
-        {
-            "status": "ok",
-            "service": "wintools-mcp",
-            "fk_available": fk_available,
-            "smb_session": is_smb_session_ok(),
-            "active_case": cfg.active_case,
-            "case_dir": cfg.case_dir,
-        }
-    )
+    # No filesystem I/O and no SMB lock here: the share as the last call found
+    # it, and the session as its last attempt ended (a hanging share must
+    # never hang the health check)
+    smb = smb_session_state()
+    body = {
+        "status": "ok",
+        "service": "wintools-mcp",
+        "fk_available": fk_available,
+        "smb_session": smb["ok"],
+        "smb_session_age_seconds": smb["age_seconds"],
+        "smb_session_checking": smb["checking"],
+        "active_case": cfg.active_case,
+        "case_dir": cfg.case_dir,
+    }
+    if share_error():  # the service answers; its evidence share doesn't
+        body["evidence_share"] = share_error()
+    return JSONResponse(body)
 
 
 # ---------------------------------------------------------------------------
@@ -189,8 +199,9 @@ async def activate_case(request: Request) -> JSONResponse:
             status_code=503,
         )
 
-    # Short-circuit if already on this case (avoids redundant YAML writes from 30s re-sync)
-    if cfg.active_case == case_id:
+    # Short-circuit if already on this case, in its folder (avoids redundant
+    # YAML writes from the 30s re-sync); a share that moved re-derives it
+    if cfg.active_case == case_id and cfg.case_dir == cfg.share_root:
         return JSONResponse(
             {"status": "already_active", "case_id": case_id, "case_dir": cfg.case_dir}
         )
@@ -264,22 +275,40 @@ async def update_smb_credentials(request: Request) -> JSONResponse:
     smb_password = body.get("smb_password", "")
     if not smb_password:
         return JSONResponse({"error": "smb_password required"}, status_code=400)
-    smb_user = body.get("smb_user", cfg.smb_user or "vhir-smb")
-
-    cfg.smb_user = smb_user
-    cfg.smb_password = smb_password
-
+    # One update at a time: two interleaved would run with one request's
+    # credentials and save the other's. The attempt, its save and its audit
+    # entry run off the event loop, since they wait on net use and the share;
+    # a cancelled request still waits for them (outlast_cancel), so the locks
+    # outlast them.
+    # ...and never under a running tool: it can drop the share the tool uses
+    from wintools_mcp.server import outlast_cancel, run_limiter
     from wintools_mcp.smb import establish_smb_session
 
-    success = establish_smb_session(cfg)
+    async with (
+        request.app.state.smb_update_lock,
+        run_limiter(request.app.state.one_at_a_time),
+    ):
+        # the user name, when not given, is the one in use after the update ahead
+        smb_user = body.get("smb_user", cfg.smb_user or "vhir-smb")
+        cfg.smb_user = smb_user
+        cfg.smb_password = smb_password
+        pin = snapshot()  # its audit entry goes to the case active now
 
-    # Persist to config.yaml so it survives restart
-    _persist_config_fields(cfg, {"smb_user": smb_user, "smb_password": smb_password})
-    _control_audit.log(
-        tool="update_smb_credentials",
-        params={"smb_user": smb_user},
-        result_summary=f"session={'ok' if success else 'failed'}",
-    )
+        def update() -> bool:
+            success = establish_smb_session(cfg)
+            # Persist to config.yaml so it survives restart
+            _persist_config_fields(
+                cfg, {"smb_user": smb_user, "smb_password": smb_password}
+            )
+            with pinned_case(pin):
+                _control_audit.log(
+                    tool="update_smb_credentials",
+                    params={"smb_user": smb_user},
+                    result_summary=f"session={'ok' if success else 'failed'}",
+                )
+            return success
+
+        success = await outlast_cancel(update)
 
     if success:
         return JSONResponse(
@@ -388,7 +417,11 @@ def create_http_app(config: WintoolsConfig) -> Starlette:
         Route("/mcp", endpoint=auth_wrapped),
     ]
 
-    return Starlette(routes=routes, lifespan=lifespan)
+    app = Starlette(routes=routes, lifespan=lifespan)
+    # one credentials update at a time (an asyncio lock is its app's: its loop)
+    app.state.smb_update_lock = asyncio.Lock()
+    app.state.one_at_a_time = server.one_at_a_time  # the tools' limiter
+    return app
 
 
 def _extract_mcp_route(mcp_starlette_app: Starlette) -> Any:

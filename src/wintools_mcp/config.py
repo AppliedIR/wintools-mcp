@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
+import copy
 import getpass
 import logging
 import os
@@ -82,6 +85,12 @@ class WintoolsConfig:
         cfg.active_case = os.environ.get("VHIR_ACTIVE_CASE", cfg.active_case)
         cfg.share_root = os.environ.get("VHIR_SHARE_ROOT", cfg.share_root)
         cfg.audit_dir = os.environ.get("VHIR_AUDIT_DIR", cfg.audit_dir)
+        # Joined to SIFT, the case is the share: while one is active, its
+        # folder is the share root, whatever an earlier share left in
+        # config.yaml (a re-join moves the share)
+        if cfg.share_root and cfg.active_case:
+            cfg.case_dir = cfg.share_root
+            os.environ["VHIR_CASE_DIR"] = cfg.share_root
 
         # Examiner identity: VHIR_EXAMINER > VHIR_ANALYST (deprecated) > OS username
         # Set once at startup, immutable for process lifetime.
@@ -237,11 +246,66 @@ class WintoolsConfig:
 _config: WintoolsConfig | None = None
 
 
+@dataclass
+class PinnedCase:
+    """What a run sees of the case: the config, VHIR_CASE_DIR,
+    VHIR_ACTIVE_CASE and the active-case pointer, as they were when it
+    started."""
+
+    config: WintoolsConfig
+    case_dir_env: str
+    active_case_env: str
+    pointer: str | None  # ~/.vhir/active_case, or None if unreadable
+
+
+_pinned: contextvars.ContextVar[PinnedCase | None] = contextvars.ContextVar(
+    "wintools_pinned_case", default=None
+)
+
+
 def get_config(config_file: str | None = None) -> WintoolsConfig:
     global _config
+    pin = _pinned.get()
+    if pin is not None:  # inside a run: the case it started in
+        return pin.config
     if _config is None:
         _config = WintoolsConfig.from_env(config_file)
     return _config
+
+
+def pinned() -> PinnedCase | None:
+    """The running tool's pinned case, or None outside a run."""
+    return _pinned.get()
+
+
+def snapshot() -> PinnedCase:
+    """The case as it is now: what a run started now keeps. Taken on the
+    event loop, where activate and deactivate change the case without an
+    await, so it never sees half of one."""
+    try:
+        pointer = (Path.home() / ".vhir" / "active_case").read_text().strip()
+    except OSError:
+        pointer = None
+    return PinnedCase(
+        config=copy.copy(get_config()),
+        case_dir_env=os.environ.get("VHIR_CASE_DIR", "").strip(),
+        active_case_env=os.environ.get("VHIR_ACTIVE_CASE", ""),
+        pointer=pointer,
+    )
+
+
+@contextlib.contextmanager
+def pinned_case(pin: PinnedCase | None = None):
+    """Pin the case for the run inside the block (the one active now, or
+    ``pin``): a case activated or deactivated meanwhile doesn't move its
+    audit entry or its outputs."""
+    if pin is None:
+        pin = snapshot()
+    token = _pinned.set(pin)
+    try:
+        yield pin
+    finally:
+        _pinned.reset(token)
 
 
 def reset_config() -> None:

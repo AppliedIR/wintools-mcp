@@ -12,12 +12,66 @@ import logging
 import os
 import re
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
+_share_error = ""  # why the case folder's share can't be read, or ""
+_share_lock = threading.Lock()
+
+
+def _set_share_error(reason: str) -> None:
+    global _share_error
+    with _share_lock:
+        _share_error = reason
+
+
+# Windows and POSIX error numbers, as fixed categories
+_REASONS = {
+    1: "not permitted",
+    2: "not found",
+    5: "access denied",
+    13: "access denied",
+    53: "share not reachable",
+    59: "network error",
+    64: "share not reachable",
+    67: "share not reachable",
+    86: "wrong password",
+    1219: "mapped already with other credentials",
+    1326: "wrong user name or password",
+}
+
+
+def share_reason(e: BaseException | int | None) -> str:
+    """A fixed category for why the share failed, from an exception or an
+    error number: never the exception's text, which can carry a command
+    line (net use's holds the SMB password), for the share state, /health
+    and the log."""
+    import subprocess
+
+    if isinstance(e, subprocess.TimeoutExpired):
+        return "timed out"
+    code = e
+    if isinstance(e, OSError):
+        code = getattr(e, "winerror", None) or e.errno
+    elif isinstance(e, BaseException):
+        return f"failed ({type(e).__name__})"
+    if not code:
+        return "failed"
+    return _REASONS.get(code, f"error {code}")
+
+
+def share_error() -> str:
+    """Why the evidence share can't be read now ("" when it can): for the
+    call's warnings and /health."""
+    with _share_lock:
+        return _share_error
+
+
+_ULID_ALPHABET = "0123456789abcdefghjkmnpqrstvwxyz"  # Crockford base32, lowercase
 _EXAMINER_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,19}$")
 
 
@@ -55,11 +109,23 @@ def resolve_examiner() -> str:
     return slug
 
 
+def _active_case_id() -> str:
+    """VHIR_ACTIVE_CASE, as it was when the running tool started."""
+    from wintools_mcp.config import pinned
+
+    pin = pinned()
+    return (
+        pin.active_case_env
+        if pin is not None
+        else os.environ.get("VHIR_ACTIVE_CASE", "")
+    )
+
+
 class AuditWriter:
     """Writes audit entries to a per-MCP JSONL file.
 
-    Thread-safe: sequence counter protected by lock,
-    file writes wrapped in try/except with fsync for durability.
+    Ids need no counter or lock: each ends in a ULID. File writes are wrapped
+    in try/except with fsync for durability.
     """
 
     def __init__(
@@ -67,9 +133,6 @@ class AuditWriter:
     ) -> None:
         self.mcp_name = mcp_name
         self._explicit_audit_dir = audit_dir
-        self._sequence = 0
-        self._date_str = ""
-        self._lock = threading.Lock()
 
     @property
     def examiner(self) -> str:
@@ -79,96 +142,78 @@ class AuditWriter:
         """Get the audit directory.
 
         Priority: explicit audit_dir > VHIR_AUDIT_DIR env > VHIR_CASE_DIR/audit/.
+        A case folder on a share this process can't read (access denied,
+        a dropped session) is reported through share_error(), never raised:
+        one denied share must not fail every call.
         """
-        if self._explicit_audit_dir:
-            audit_dir = Path(self._explicit_audit_dir)
-        else:
-            env_audit = os.environ.get("VHIR_AUDIT_DIR")
-            if env_audit:
-                audit_dir = Path(env_audit)
-            else:
-                case_dir = os.environ.get("VHIR_CASE_DIR", "").strip()
-                # Validate: must be a directory with CASE.yaml
-                if case_dir:
-                    path = Path(case_dir)
-                    if path.is_dir() and (path / "CASE.yaml").exists():
-                        audit_dir = path / "audit"
-                    else:
-                        case_dir = ""  # set-but-wrong, try active_case
-                if not case_dir:
-                    # Fallback: read active case pointer file
-                    try:
-                        case_dir = (
-                            (Path.home() / ".vhir" / "active_case").read_text().strip()
-                        )
-                    except OSError:
-                        return None
-                    if not case_dir:
-                        return None
-                    path = Path(case_dir)
-                    if not path.is_dir() or not (path / "CASE.yaml").exists():
-                        logger.warning(
-                            "VHIR_CASE_DIR=%s is not a case directory, skipping audit",
-                            case_dir,
-                        )
-                        return None
-                    audit_dir = path / "audit"
         try:
+            audit_dir = self._find_audit_dir()
+            if audit_dir is None:
+                return None
             audit_dir.mkdir(parents=True, exist_ok=True)
         except OSError as e:
-            logger.warning("Failed to create audit directory %s: %s", audit_dir, e)
+            _set_share_error(f"evidence share not accessible: {share_reason(e)}")
+            logger.warning("Audit directory not accessible: %s", share_reason(e))
             return None
+        _set_share_error("")
         return audit_dir
 
-    def _next_audit_id(self) -> str:
-        """Generate next audit ID: {prefix}-{examiner}-{date}-{seq}."""
-        with self._lock:
-            today = datetime.now(timezone.utc).strftime("%Y%m%d")
-            if today != self._date_str:
-                self._date_str = today
-                self._sequence = self._resume_sequence(today)
-            self._sequence += 1
-            seq = self._sequence
-        prefix = self.mcp_name.replace("-mcp", "").replace("-", "")
-        return f"{prefix}-{self.examiner}-{today}-{seq:06d}"
+    def _find_audit_dir(self) -> Path | None:
+        if self._explicit_audit_dir:
+            return Path(self._explicit_audit_dir)
+        env_audit = os.environ.get("VHIR_AUDIT_DIR")
+        if env_audit:
+            return Path(env_audit)
+        from wintools_mcp import share_guard
 
-    def _resume_sequence(self, date_str: str) -> int:
-        """Scan existing audit JSONL for highest sequence on this date.
+        try:  # the case's own log, whichever way it's found
+            share_guard.before_write()
+        except share_guard.ShareRefused:
+            return None  # noted for /health
+        from wintools_mcp.config import pinned
 
-        Prevents duplicate evidence IDs after server restart.
-        Must be called under self._lock.
-        """
-        audit_dir = self._get_audit_dir()
-        if not audit_dir:
-            return 0
-        log_file = audit_dir / f"{self.mcp_name}.jsonl"
-        if not log_file.exists():
-            return 0
-        prefix = self.mcp_name.replace("-mcp", "").replace("-", "")
-        pattern = f"{prefix}-{self.examiner}-{date_str}-"
-        max_seq = 0
-        try:
-            text = log_file.read_text(encoding="utf-8", errors="replace")
-        except OSError as e:
+        pin = pinned()  # inside a run: the case it started in, as it was
+        case_dir = (
+            pin.case_dir_env
+            if pin is not None
+            else os.environ.get("VHIR_CASE_DIR", "").strip()
+        )
+        # Validate: must be a directory with CASE.yaml
+        if case_dir:
+            path = Path(case_dir)
+            if path.is_dir() and (path / "CASE.yaml").exists():
+                return path / "audit"
+        # Set-but-wrong or unset: read the active case pointer file
+        if pin is not None:
+            case_dir = pin.pointer
+            if case_dir is None:
+                return None
+        else:
+            try:  # (a local file: unreadable means no active case)
+                case_dir = (Path.home() / ".vhir" / "active_case").read_text().strip()
+            except OSError:
+                return None
+        if not case_dir:
+            return None
+        path = Path(case_dir)
+        if not path.is_dir() or not (path / "CASE.yaml").exists():
             logger.warning(
-                "Failed to read audit log for sequence resume %s: %s", log_file, e
+                "VHIR_CASE_DIR=%s is not a case directory, skipping audit", case_dir
             )
-            return 0
-        for line in text.strip().split("\n"):
-            if not line:
-                continue
-            try:
-                entry = json.loads(line)
-                eid = entry.get("audit_id", "")
-                if eid.startswith(pattern):
-                    try:
-                        seq = int(eid[len(pattern) :])
-                        max_seq = max(max_seq, seq)
-                    except ValueError:
-                        pass
-            except json.JSONDecodeError:
-                continue
-        return max_seq
+            return None
+        return path / "audit"
+
+    def _next_audit_id(self) -> str:
+        """Generate the next audit ID: {prefix}-{examiner}-{date}-{ulid}.
+
+        The ULID (48-bit milliseconds, 80 random bits) makes the id unique
+        without a counter, across writers and processes.
+        """
+        today = datetime.now(timezone.utc).strftime("%Y%m%d")
+        n = (time.time_ns() // 1_000_000) << 80 | int.from_bytes(os.urandom(10), "big")
+        ulid = "".join(_ULID_ALPHABET[(n >> s) & 31] for s in range(125, -1, -5))
+        prefix = self.mcp_name.replace("-mcp", "").replace("-", "")
+        return f"{prefix}-{self.examiner}-{today}-{ulid}"
 
     def log(
         self,
@@ -183,8 +228,10 @@ class AuditWriter:
         input_sha256s: list[str] | None = None,
         input_detection_method: str = "",
         source_evidence: str = "",
+        extra: dict[str, Any] | None = None,
     ) -> str | None:
-        """Write an audit entry. Returns the audit_id, or None on failure."""
+        """Write an audit entry. Returns the audit_id, or None on failure.
+        ``extra`` adds fields to the entry (never over the ones above)."""
         if not self._get_audit_dir():
             return None
         if audit_id is None:
@@ -196,7 +243,7 @@ class AuditWriter:
             "tool": tool,
             "audit_id": audit_id,
             "examiner": self.examiner,
-            "case_id": case_id or os.environ.get("VHIR_ACTIVE_CASE", ""),
+            "case_id": case_id or _active_case_id(),
             "source": source,
             "params": params,
             "result_summary": _summarize(result_summary),
@@ -210,6 +257,8 @@ class AuditWriter:
             entry["input_detection_method"] = input_detection_method
         if source_evidence:
             entry["source_evidence"] = source_evidence
+        for key, value in (extra or {}).items():
+            entry.setdefault(key, value)
 
         if not self._write_entry(entry):
             logger.warning(
@@ -239,8 +288,9 @@ class AuditWriter:
                 f.write(json.dumps(entry, default=str) + "\n")
                 f.flush()
                 os.fsync(f.fileno())
-            return True
+            return True  # (the share's error was cleared when its folder was found)
         except OSError as e:
+            _set_share_error(f"evidence share not accessible: {share_reason(e)}")
             logger.warning(
                 "Failed to write audit entry for audit_id=%s tool=%s: %s "
                 "(this audit_id was NOT recorded to the audit trail)",
@@ -258,7 +308,11 @@ class AuditWriter:
         if not audit_dir:
             return []
         log_file = audit_dir / f"{self.mcp_name}.jsonl"
-        if not log_file.exists():
+        try:
+            if not log_file.exists():
+                return []
+        except OSError as e:
+            _set_share_error(f"evidence share not accessible: {share_reason(e)}")
             return []
         entries = []
         try:
@@ -278,14 +332,14 @@ class AuditWriter:
                         continue
                     entries.append(entry)
         except OSError as e:
-            logger.warning("Failed to read audit entries from %s: %s", log_file, e)
+            _set_share_error(f"evidence share not accessible: {share_reason(e)}")
+            logger.warning(
+                "Failed to read audit entries from %s: %s", log_file, share_reason(e)
+            )
         return entries
 
     def reset_counter(self) -> None:
-        """Reset the evidence ID counter. For testing only."""
-        with self._lock:
-            self._sequence = 0
-            self._date_str = ""
+        """Kept for callers' tests: ids no longer use a counter."""
 
 
 def _summarize(result: Any) -> Any:

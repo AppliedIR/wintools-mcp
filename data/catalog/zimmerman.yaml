@@ -9,7 +9,6 @@ tools:
     output_flag: "--csv"
     timeout_seconds: 300
     fk_tool_name: AmcacheParser
-    version_flag: "--version"
     install_methods:
       - method: direct
         url: "https://ericzimmerman.github.io/#!index.md"
@@ -46,6 +45,7 @@ tools:
     output_flag: "--csv"
     timeout_seconds: 600
     fk_tool_name: EvtxECmd
+    settings_paths: ["Maps"]
     install_methods:
       - method: direct
         url: "https://ericzimmerman.github.io/#!index.md"
@@ -148,6 +148,7 @@ tools:
     output_flag: "--csv"
     timeout_seconds: 600
     fk_tool_name: RECmd
+    settings_paths: ["BatchExamples"]
     install_methods:
       - method: direct
         url: "https://ericzimmerman.github.io/#!index.md"
@@ -160,7 +161,7 @@ tools:
     binary: SBECmd.exe
     description: "Parse ShellBags for folder access history"
     input_style: flag
-    input_flag: "-f"
+    input_flag: "-d"
     output_format: csv
     output_flag: "--csv"
     timeout_seconds: 300
@@ -215,6 +216,10 @@ tools:
     output_format: csv
     output_flag: "--csv"
     timeout_seconds: 300
+    # it loads the SQLite.Interop.dll it writes beside itself, which the case share won't run;
+    # it reads copies of its db and the -wal, -shm, -journal beside it: SQLite can't
+    # open the share's path, and rewrites the files it opens
+    local_work_folder: true
     fk_tool_name: WxTCmd
     install_methods:
       - method: direct
@@ -229,8 +234,7 @@ tools:
     description: "Extract strings with regex pattern matching"
     input_style: flag
     input_flag: "-f"
-    output_format: csv
-    output_flag: "--csv"
+    output_format: text
     timeout_seconds: 600
     fk_tool_name: bstrings
     install_methods:

@@ -16,17 +16,17 @@ The installer requires you to type `security_hole` before proceeding, or pass `-
 
 ## Prerequisites
 
-- **Python 3.10+** — [python.org/downloads](https://www.python.org/downloads/)
+- **Python 3.10+ (64-bit)** — [python.org/downloads](https://www.python.org/downloads/)
 - **Git** — [git-scm.com](https://git-scm.com/)
 - **.NET Runtime** — Required for Zimmerman tools. [dotnet.microsoft.com](https://dotnet.microsoft.com/download)
 
 ## Automated Install
 
-The recommended approach uses the installer script:
+The recommended approach uses the installer script. Windows 10/11 refuses to run scripts by default, so each installer line on this page first allows them for this PowerShell window only:
 
 ```powershell
 git clone https://github.com/AppliedIR/wintools-mcp.git; cd wintools-mcp
-.\scripts\setup-windows.ps1
+Set-ExecutionPolicy -Scope Process Bypass -Force; .\scripts\setup-windows.ps1
 ```
 
 The installer runs 7 phases: prerequisites, install, examiner identity, tool scan, case directory setup, MCP server start, and auto-start configuration.
@@ -36,13 +36,13 @@ The installer runs 7 phases: prerequisites, install, examiner identity, tool sca
 **Valhuntir-integrated (default)** — Full platform integration with a SIFT workstation. Case directory accessed via SMB share. Audit trail, evidence, and tool output written to the shared case directory.
 
 ```powershell
-.\setup-windows.ps1
+Set-ExecutionPolicy -Scope Process Bypass -Force; .\setup-windows.ps1
 ```
 
-**Standalone** — Independent operation without a SIFT workstation. Case directory and audit trail stored locally on this machine.
+**Standalone** (deprecated; removed in 0.7.0) — Independent operation without a SIFT workstation. Case directory and audit trail stored locally on this machine.
 
 ```powershell
-.\setup-windows.ps1 -Standalone
+Set-ExecutionPolicy -Scope Process Bypass -Force; .\setup-windows.ps1 -Standalone
 ```
 
 ### Installer Switches
@@ -50,7 +50,7 @@ The installer runs 7 phases: prerequisites, install, examiner identity, tool sca
 | Switch | Description |
 |--------|-------------|
 | `-AcknowledgeSecurityHole` | Bypass the interactive security prompt (required for `-NonInteractive`) |
-| `-Standalone` | Local case directory instead of SMB to SIFT |
+| `-Standalone` | Local case directory instead of SMB to SIFT (deprecated; removed in 0.7.0) |
 | `-NonInteractive` | No prompts, use defaults for all options |
 | `-InstallDir PATH` | Installation directory (default: `C:\Tools\vhir`) |
 | `-Examiner NAME` | Examiner slug (default: Windows username) |
@@ -59,17 +59,21 @@ The installer runs 7 phases: prerequisites, install, examiner identity, tool sca
 | `-StaticIP ADDR` | Static IP for this machine (skips prompt) |
 | `-NoAuth` | Skip API key generation (development only) |
 
+### Updating
+
+Update SIFT first, and re-join it before updating wintools on Windows: on SIFT run `vhir update`, then `vhir setup join-code`; then on Windows run `setup-windows.ps1` with the new join code. A wintools-mcp updated before SIFT re-joins writes nothing to the case ("the evidence share has no case marker") until SIFT re-joins, or until the case is activated again on SIFT (`vhir case activate <case>`).
+
 ### Scripted Examples
 
 ```powershell
 # Non-interactive Valhuntir install
-.\setup-windows.ps1 -NonInteractive -AcknowledgeSecurityHole
+Set-ExecutionPolicy -Scope Process Bypass -Force; .\setup-windows.ps1 -NonInteractive -AcknowledgeSecurityHole
 
 # Non-interactive standalone
-.\setup-windows.ps1 -Standalone -NonInteractive -AcknowledgeSecurityHole
+Set-ExecutionPolicy -Scope Process Bypass -Force; .\setup-windows.ps1 -Standalone -NonInteractive -AcknowledgeSecurityHole
 
 # Custom directory, examiner, and port
-.\setup-windows.ps1 -InstallDir "D:\Forensics\vhir" -Examiner "steve" -Port 8443 -AcknowledgeSecurityHole
+Set-ExecutionPolicy -Scope Process Bypass -Force; .\setup-windows.ps1 -InstallDir "D:\Forensics\vhir" -Examiner "steve" -Port 8443 -AcknowledgeSecurityHole
 ```
 
 ## Manual Install
@@ -87,6 +91,8 @@ The `[fk]` extra installs [forensic-knowledge](https://github.com/AppliedIR/sift
 ## Deployment Architectures
 
 ### Architecture 1: Solo Analyst (Standalone)
+
+> **Deprecated:** wintools-mcp Standalone mode (`setup-windows.ps1 -Standalone`) is deprecated and will be removed in 0.7.0. Join wintools-mcp to the SIFT gateway instead.
 
 One Windows VM with forensic tools, wintools-mcp, and the LLM client all on the same machine.
 
@@ -107,7 +113,7 @@ One Windows VM with forensic tools, wintools-mcp, and the LLM client all on the 
 
 Setup:
 ```powershell
-.\setup-windows.ps1 -Standalone
+Set-ExecutionPolicy -Scope Process Bypass -Force; .\setup-windows.ps1 -Standalone
 # Case dir is local. No SMB needed.
 set VHIR_CASE_DIR=C:\Tools\vhir\cases\INC-2026-0001
 ```
@@ -137,7 +143,7 @@ Setup:
 ./sift-install.sh
 
 # On Windows:
-.\setup-windows.ps1
+Set-ExecutionPolicy -Scope Process Bypass -Force; .\setup-windows.ps1
 
 # Map the SIFT share on Windows:
 net use Z: \\192.168.1.10\cases /persistent:yes
@@ -172,7 +178,7 @@ Setup:
 ./sift-install.sh --remote
 
 # On Windows:
-.\setup-windows.ps1
+Set-ExecutionPolicy -Scope Process Bypass -Force; .\setup-windows.ps1
 
 # On analyst machine:
 pip install vhir
@@ -237,6 +243,8 @@ set VHIR_CASE_DIR=Z:\INC-2026-0001
 When `VHIR_CASE_DIR` is set, wintools-mcp writes audit entries to `audit\wintools-mcp.jsonl` within the case directory. This is the same layout that SIFT MCPs use, creating a unified audit trail.
 
 ### Standalone Mode (Local)
+
+> **Deprecated:** wintools-mcp Standalone mode (`setup-windows.ps1 -Standalone`) is deprecated and will be removed in 0.7.0. Join wintools-mcp to the SIFT gateway instead.
 
 In standalone mode, cases are stored locally:
 
@@ -313,3 +321,4 @@ python -m wintools_mcp --scan
 | SMB share not accessible | Firewall or credentials | Check `net use` status; verify SIFT Samba config |
 | Audit entries not recorded | `VHIR_CASE_DIR` not set | Set `VHIR_CASE_DIR` to active case path |
 | Health check fails | Port conflict or bind error | Check if another process uses port 4624 |
+| "the evidence share has no case marker" | wintools-mcp updated before SIFT re-joined | On SIFT, re-join (`vhir setup join-code`, then `setup-windows.ps1` with the new code) or run `vhir case activate <case>`, then retry |

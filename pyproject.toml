@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "wintools-mcp"
-version = "0.6.1"
+version = "0.6.6.2"
 description = "Windows forensic MCP: CLI tool execution with dynamic discovery and installation guidance"
 requires-python = ">=3.10"
 license = {text = "MIT"}
@@ -21,10 +21,11 @@ classifiers = [
 ]
 dependencies = [
     "mcp>=1.26,<2",
+    "anyio>=4.5,<5",  # server.py runs each tool in a worker thread
     "pyyaml>=6.0,<7",
-    "starlette>=0.49.1,<1",
+    "starlette>=1.3.1,<2",
     "uvicorn>=0.30,<1",
-    "cryptography>=41,<44",
+    "cryptography>=50,<51",
 ]
 
 [project.optional-dependencies]

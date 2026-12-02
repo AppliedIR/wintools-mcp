@@ -6,8 +6,9 @@ import itertools
 import logging
 from typing import Any
 
-from wintools_mcp.catalog import get_tool_def, load_catalog
-from wintools_mcp.environment import find_tool
+from wintools_mcp import versions
+from wintools_mcp.catalog import get_tool_def, load_catalog, version_in
+from wintools_mcp.environment import tool_copies, tool_path
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +57,7 @@ def list_available_tools(category: str | None = None) -> list[dict]:
     for td in catalog.values():
         if category and td.category != category:
             continue
-        path = find_tool(td.binary)
+        path = tool_path(td)
         results.append(
             {
                 "name": td.name,
@@ -75,7 +76,7 @@ def list_missing_tools() -> list[dict]:
     catalog = load_catalog()
     missing = []
     for td in catalog.values():
-        if find_tool(td.binary):
+        if tool_path(td):
             continue
         entry: dict[str, Any] = {
             "name": td.name,
@@ -106,13 +107,38 @@ def check_tools(tool_names: list[str] | None = None) -> dict:
 
     results = {}
     for name, td in tools.items():
-        path = find_tool(td.binary)
+        path = tool_path(td)
         results[name] = {
             "binary": td.binary,
             "available": path is not None,
             "path": path,
+            **_installed(td, path),
         }
     return results
+
+
+def _installed(td, path: str | None) -> dict:
+    """The version of the copy that runs, and every other copy found (with
+    its version), so a second copy is never silent."""
+    if not path:
+        return {}
+    info = versions.tool_version(path, td)
+    out = {"installed_version": info["tool_version"], "resolved_path": path}
+    if info.get("version_probe_output"):
+        out["version_probe_output"] = info["version_probe_output"]
+    if td.exec_type == "script":
+        return out
+    copies = tool_copies(td.binary)
+    if len(copies) > 1:
+        out["copies"] = [
+            {
+                "path": c,
+                "version": versions.tool_version(c, td)["tool_version"],
+                "runs": c == path,
+            }  # fmt: skip
+            for c in copies
+        ]
+    return out
 
 
 def get_tool_help(tool_name: str) -> dict:
@@ -129,13 +155,15 @@ def get_tool_help(tool_name: str) -> dict:
         "input_style": td.input_style,
         "input_flag": td.input_flag,
         "output_format": td.output_format,
-        "common_flags": td.common_flags,
     }
 
-    path = find_tool(td.binary)
+    path = tool_path(td)
     result["available"] = path is not None
     if path:
         result["path"] = path
+        result.update(_installed(td, path))
+        result.update(versions.tool_help(path, td))  # the tool's own, every call
+    result.update(_recipes(td, result.get("installed_version", "")))
 
     # FK enrichment
     if fk_loader:
@@ -157,6 +185,32 @@ def get_tool_help(tool_name: str) -> dict:
             logger.warning("FK enrichment failed for %s: %s", td.knowledge_name, e)
 
     return result
+
+
+def _recipes(td, version: str) -> dict:
+    """The tool's tested calls for the installed version, and the rest, each
+    named with the versions it was checked on. A version none was checked on
+    is said."""
+    if not td.recipes:
+        return {}
+    ours = [r for r in td.recipes if version_in(version, str(r.get("versions", "")))]
+    others = [
+        {**r, "note": f"tested on {r.get('versions', '?')} only"}
+        for r in td.recipes
+        if r not in ours
+    ]
+    out: dict[str, Any] = {"recipes": ours}
+    if others:
+        out["recipes_other_versions"] = others
+    if not ours:
+        ranges = sorted({str(r.get("versions", "?")) for r in td.recipes})
+        known = version and version != versions.UNKNOWN
+        named = version if known else "of an unknown version"
+        out["no_recipe"] = (
+            f"No recipe for {td.name} {named}; "
+            f"tested on {', '.join(ranges)}. Use the tool's own help."
+        )
+    return out
 
 
 def suggest_tools(artifact_type: str, question: str = "") -> dict:
@@ -205,7 +259,7 @@ def suggest_tools(artifact_type: str, question: str = "") -> dict:
 
             entry: dict[str, Any] = {"tool": tool_name, "artifact": art_name}
             if td:
-                path = find_tool(td.binary)
+                path = tool_path(td)
                 entry["binary"] = td.binary
                 entry["available"] = path is not None
                 if not path and td.install_methods:

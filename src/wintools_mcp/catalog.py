@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -61,23 +62,6 @@ BLOCKED_BINARIES = frozenset(
     }
 )
 
-PS_SCRIPT_EXCEPTIONS = frozenset(
-    {
-        "get-injectedthreadex.ps1",
-    }
-)
-
-_PS_BANNED_FLAGS = frozenset(
-    {
-        "-command",
-        "-c",
-        "-encodedcommand",
-        "-e",
-        "-enc",
-        "-invoke-expression",
-    }
-)
-
 
 def _find_catalog_dir() -> Path:
     global _CATALOG_DIR
@@ -120,21 +104,68 @@ class ToolDefinition:
     output_flag: str = ""  # e.g. "--csv" — server auto-injects output dir if user omits
     timeout_seconds: int = 600
     description: str = ""
-    common_flags: list[dict] = field(default_factory=list)
+    # Tested calls, each tagged with the versions it was checked on:
+    # [{task, versions (">=14.3,<15"), argv, notes}]
+    recipes: list[dict] = field(default_factory=list)
     fk_tool_name: str = ""
-    version_flag: str = "--version"
-    success_exit_codes: list[int] = field(default_factory=lambda: [0])
-    exit_code_meanings: dict[int, str] = field(default_factory=dict)
+    # Asked only when the file has no VERSIONINFO: {"argv": [...], "pattern":
+    # a regex whose first group is the version}
+    version_probe: dict = field(default_factory=dict)
+    # The argv that print the tool's own help, tried in order (default
+    # --help, then -h)
+    help_argv: list[list[str]] = field(default_factory=list)
     install_methods: list[InstallMethod] = field(default_factory=list)
     install_paths: list[str] = field(default_factory=list)
     alternatives: list[str] = field(default_factory=list)
+    # Settings the tool reads beside its binary (folders, relative to it):
+    # their hashes are recorded with each run
+    settings_paths: list[str] = field(default_factory=list)
+    # A Sysinternals tool's key under HKCU\Software\Sysinternals: its
+    # EulaAccepted value says whether the account running wintools has
+    # accepted the tool's EULA. Not accepted, the run passes -accepteula and
+    # its reply says the EULA was accepted on the examiner's behalf
+    eula_key: str = ""
+    # Runs in a case are made in a private folder of this account's own, not
+    # the run's folder on the share, for a tool that runs what it writes there,
+    # on copies of its input file and the SQLite files beside it (generic)
+    local_work_folder: bool = False
 
     @property
     def knowledge_name(self) -> str:
         return self.fk_tool_name or self.name
 
-    def is_success(self, exit_code: int) -> bool:
-        return exit_code in self.success_exit_codes
+
+def _release(version: str) -> tuple[tuple[int, ...], int] | None:
+    """A version's numbers and whether it is a release ("v4.2.0" -> ((4, 2,
+    0), 1); "4.0.0-rc1" -> ((4, 0, 0), 0): a pre-release comes before its
+    release). None when it has no numbers."""
+    base = version.split("+")[0]
+    nums = re.findall(r"\d+", base.split("-")[0])
+    if not nums:
+        return None
+    return tuple(int(n) for n in nums), 0 if "-" in base else 1
+
+
+def version_in(version: str, versions: str) -> bool:
+    """Whether ``version`` is in a range such as ">=4.0,<5" (every comma
+    clause must hold; >=, >, <=, <, ==). An unreadable version is in none,
+    and a blank or unreadable range holds none."""
+    have = _release(version or "")
+    clauses = [c.strip() for c in versions.split(",") if c.strip()]
+    if have is None or not clauses:
+        return False
+    for clause in clauses:
+        m = re.match(r"(>=|<=|==|>|<)\s*(.+)", clause)
+        want = _release(m.group(2)) if m else None
+        if want is None:
+            return False
+        n = max(len(have[0]), len(want[0]))
+        a = (have[0] + (0,) * (n - len(have[0])), have[1])
+        b = (want[0] + (0,) * (n - len(want[0])), want[1])
+        holds = {">=": a >= b, "<=": a <= b, "==": a == b, ">": a > b, "<": a < b}
+        if not holds[m.group(1)]:
+            return False
+    return True
 
 
 _catalog_loaded = False
@@ -186,11 +217,6 @@ def load_catalog() -> dict[str, ToolDefinition]:
                     )
                 )
 
-            raw_codes = tool_entry.get("success_exit_codes", [0])
-            success_exit_codes = [int(c) for c in raw_codes]
-            raw_meanings = tool_entry.get("exit_code_meanings", {})
-            exit_code_meanings = {int(k): str(v) for k, v in raw_meanings.items()}
-
             td = ToolDefinition(
                 name=name,
                 binary=tool_entry.get("binary", name),
@@ -202,14 +228,18 @@ def load_catalog() -> dict[str, ToolDefinition]:
                 output_flag=tool_entry.get("output_flag", ""),
                 timeout_seconds=tool_entry.get("timeout_seconds", 600),
                 description=tool_entry.get("description", ""),
-                common_flags=tool_entry.get("common_flags", []),
+                recipes=[dict(r) for r in tool_entry.get("recipes") or []],
                 fk_tool_name=tool_entry.get("fk_tool_name", ""),
-                version_flag=tool_entry.get("version_flag", "--version"),
-                success_exit_codes=success_exit_codes,
-                exit_code_meanings=exit_code_meanings,
+                version_probe=dict(tool_entry.get("version_probe") or {}),
+                help_argv=[
+                    [str(a) for a in argv] for argv in tool_entry.get("help_argv") or []
+                ],
                 install_methods=install_methods,
                 install_paths=tool_entry.get("install_paths", []),
                 alternatives=tool_entry.get("alternatives", []),
+                settings_paths=list(tool_entry.get("settings_paths", [])),
+                eula_key=str(tool_entry.get("eula_key", "")),
+                local_work_folder=bool(tool_entry.get("local_work_folder", False)),
             )
             _catalog_cache[name.lower()] = td
 
@@ -218,7 +248,24 @@ def load_catalog() -> dict[str, ToolDefinition]:
 
 
 def get_tool_def(name: str) -> ToolDefinition | None:
-    return load_catalog().get(name.lower())
+    """A tool by its catalog name, or by its binary (with or without .exe, in
+    any folder): callers name either. A script's interpreter is never its key."""
+    catalog = load_catalog()
+    key = name.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    stem = key.removesuffix(".exe")
+    return (
+        catalog.get(key)
+        or catalog.get(stem)
+        or next(
+            (
+                td
+                for td in catalog.values()
+                if td.exec_type != "script"
+                and td.binary.lower().removesuffix(".exe") == stem
+            ),
+            None,
+        )
+    )
 
 
 def list_tools_in_catalog(category: str | None = None) -> list[dict]:
@@ -253,10 +300,7 @@ def validate_command(cmd: list[str]) -> str | None:
 
     binary = Path(cmd[0]).name.lower()
 
-    # Check if this is a controlled PS script exception
     if binary in ("powershell.exe", "pwsh.exe"):
-        if _is_valid_ps_exception(cmd):
-            return None
         return "Arbitrary PowerShell execution is blocked"
 
     # Check denylist (hardcoded)
@@ -268,37 +312,6 @@ def validate_command(cmd: list[str]) -> str | None:
         return f"Binary '{binary}' is not in the approved tool catalog"
 
     return None
-
-
-def _is_valid_ps_exception(cmd: list[str]) -> bool:
-    """Validate a PowerShell command matches the controlled exception pattern."""
-    flags = [f.lower() for f in cmd[1:]]
-
-    for flag in flags:
-        if flag in _PS_BANNED_FLAGS:
-            return False
-
-    if "-noprofile" not in flags:
-        return False
-
-    try:
-        ep_idx = next(i for i, f in enumerate(flags) if f == "-executionpolicy")
-        if flags[ep_idx + 1] != "bypass":
-            return False
-    except (StopIteration, IndexError):
-        return False
-
-    try:
-        file_idx = next(i for i, f in enumerate(flags) if f == "-file")
-        script_path = cmd[file_idx + 2]  # +2 because flags is offset by 1 from cmd
-        # Handle both / and \ separators (cross-platform)
-        script_name = script_path.replace("\\", "/").split("/")[-1].lower()
-        if script_name not in PS_SCRIPT_EXCEPTIONS:
-            return False
-    except (StopIteration, IndexError):
-        return False
-
-    return True
 
 
 def clear_catalog_cache() -> None:

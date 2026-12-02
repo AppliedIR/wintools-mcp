@@ -69,6 +69,13 @@
 .PARAMETER GatewayPort
     SIFT gateway port. Default: 4508.
 
+.PARAMETER GatewayCertSha256
+    The SHA-256 of the SIFT gateway's TLS certificate, as 64 hex digits
+    (colons and case don't matter). 'vhir setup join-code' prints it in its
+    one-line command when the gateway uses HTTPS. The gateway's own CA isn't
+    in this machine's trust store, so the installer accepts only the
+    certificate with this fingerprint, for its calls to the gateway only.
+
 .PARAMETER JoinCode
     One-time join code from 'vhir setup join-code' on SIFT workstation.
     Enables automated credential exchange instead of manual copy-paste.
@@ -82,7 +89,15 @@
 .PARAMETER Update
     Update wintools-mcp: git pull, pip reinstall, restart scheduled task.
     Fails cleanly on dirty working tree or merge conflicts instead of
-    silently proceeding with stale code.
+    silently proceeding with stale code. An install made without git
+    updates from the ZIP download instead; its .venv and config.yaml stay.
+
+.PARAMETER ContinueWithoutUpdate
+    When the install's wintools-mcp folder is a git checkout that git can't
+    update (a failed pull, a local change, a checked-out tag), set up the code
+    already there instead of stopping. The setup still needs to reach GitHub
+    at the start, and PyPI to install the package. Without it, a failed update
+    stops the run, unless you answer "y" when asked.
 
 .EXAMPLE
     # Interactive install with full Valhuntir integration
@@ -127,10 +142,15 @@
         -GatewayHost 10.0.0.1 -JoinCode "ABCD-EFGH" -Examiner "analyst1"
 
 .EXAMPLE
-    # Deployment: Air-gapped lab
-    #   Pre-stage: clone wintools-mcp repo to USB, transfer to lab
-    #   Then run installer pointing to pre-staged directory
+    # Standalone, in another install directory. The installer downloads
+    # wintools-mcp from GitHub and its packages from PyPI, so it needs
+    # internet access to both: it can't install in an air-gapped lab.
     .\setup-windows.ps1 -Standalone -InstallDir "E:\vhir"
+
+.EXAMPLE
+    # Re-run on a machine whose wintools-mcp checkout can't be pulled (a local
+    # change or a tag), setting up the code already there
+    .\setup-windows.ps1 -NonInteractive -AcknowledgeSecurityHole -ContinueWithoutUpdate
 #>
 [CmdletBinding()]
 param(
@@ -145,10 +165,29 @@ param(
     [switch]$NoAuth,
     [string]$GatewayHost = "",
     [int]$GatewayPort = 4508,
+    [string]$GatewayCertSha256 = "",
     [string]$JoinCode = "",
     [switch]$Uninstall,
-    [switch]$Update
+    [switch]$Update,
+    [switch]$ContinueWithoutUpdate
 )
+
+# The SHA-256 of a script, with CRLF read as LF (a git checkout and the ZIP
+# of the same commit differ only there); "" when there is no file
+function Get-ScriptHash {
+    param([string]$Path)
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return "" }
+    $latin1 = [Text.Encoding]::GetEncoding(28591)
+    $text = $latin1.GetString([IO.File]::ReadAllBytes($Path)).Replace("`r`n", "`n")
+    $sha = [Security.Cryptography.SHA256]::Create()
+    return [BitConverter]::ToString($sha.ComputeHash($latin1.GetBytes($text))).Replace("-", "")
+}
+
+# Recorded before anything is fetched: an update can change this file, and
+# the new one is then run with the same options (Start-SetupScript)
+$startParams = @{}
+foreach ($k in $PSBoundParameters.Keys) { $startParams[$k] = $PSBoundParameters[$k] }
+$selfHash = Get-ScriptHash $PSCommandPath
 
 $ErrorActionPreference = "Stop"
 
@@ -159,6 +198,7 @@ $process = $null
 $skipServerStart = $false
 $serverHealthy = $false
 $joinSucceeded = $false
+$smbMapped = $false
 
 trap {
     if ($process -and -not $process.HasExited) {
@@ -182,6 +222,119 @@ function Write-Ok     { param($msg) Write-Host "[OK] " -ForegroundColor Green -N
 function Write-Warn   { param($msg) Write-Host "[WARN] " -ForegroundColor Yellow -NoNewline; Write-Host $msg }
 function Write-Err    { param($msg) Write-Host "[ERROR] " -ForegroundColor Red -NoNewline; Write-Host $msg }
 function Write-Header { param($msg) Write-Host "`n=== $msg ===`n" -ForegroundColor White }
+
+# The last lines of a command's captured output, indented: pip's reason when
+# it fails
+function Write-OutputTail {
+    param($Lines, [int]$Count = 20)
+    @($Lines) | ForEach-Object { "$_" } | Where-Object { $_.Trim() } |
+        Select-Object -Last $Count | ForEach-Object { Write-Host "  $_" }
+}
+
+# Whether $Path is a setup-windows.ps1 other than the running one. A re-run
+# (WINTOOLS_SETUP_RERUN) only warns: one re-run, never a loop.
+function Test-NewSetupScript {
+    param([string]$Path)
+    $hash = Get-ScriptHash $Path
+    if (-not $hash -or -not $selfHash -or $hash -eq $selfHash) { return $false }
+    if ($env:WINTOOLS_SETUP_RERUN) {
+        Write-Warn "The update changed setup-windows.ps1 again; carrying on with the one already running"
+        return $false
+    }
+    Write-Info "The update changed setup-windows.ps1: running the new one with the same options"
+    return $true
+}
+
+function Format-Quoted {
+    param([string]$Value)
+    return "'" + [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($Value) + "'"
+}
+
+# Runs $Script with $Params in a new PowerShell, the same program as this one
+# (powershell.exe or pwsh.exe from $PSHOME), and exits with its code. The new
+# PowerShell is called as a statement, never assigned, so its output and
+# prompts reach the console; WINTOOLS_SETUP_RERUN is set inside it only.
+# -RemoveAfter: $Script is a temporary copy, removed once it has run.
+function Start-SetupScript {
+    param([string]$Script, [hashtable]$Params, [switch]$RemoveAfter)
+    $pairs = foreach ($k in ($Params.Keys | Sort-Object)) {
+        $v = $Params[$k]
+        if ($v -is [System.Management.Automation.SwitchParameter] -or $v -is [bool]) {
+            $text = if ([bool]$v) { '$true' } else { '$false' }
+        } elseif ($v -is [int]) {
+            $text = [string]$v
+        } else {
+            $text = Format-Quoted ([string]$v)
+        }
+        (Format-Quoted $k) + " = " + $text
+    }
+    # A script that ends normally after a failed native command exits 0, as a
+    # -File run does; a failure with no exit code (a throw, a parameter the
+    # script doesn't take) exits 1
+    $command = '$env:WINTOOLS_SETUP_RERUN = ''1''; $p = @{ ' + ($pairs -join "; ") + ' }; & ' +
+        (Format-Quoted $Script) + ' @p; if ($?) { exit 0 } elseif ($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 }'
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+    $exe = if ($PSVersionTable.PSEdition -eq "Core") { "pwsh" } else { "powershell" }
+    if ([Environment]::OSVersion.Platform -eq "Win32NT") { $exe += ".exe" }
+    $ErrorActionPreference = "Continue"
+    & (Join-Path $PSHOME $exe) -NoProfile -ExecutionPolicy ([string](Get-ExecutionPolicy)) -OutputFormat Text -EncodedCommand $encoded
+    $code = $LASTEXITCODE
+    if ($RemoveAfter) { Remove-Item -LiteralPath $Script -Force -ErrorAction SilentlyContinue }
+    exit $code
+}
+
+# 64-bit only: the cryptography package ships no 32-bit Windows build
+function Get-PythonBits {
+    param($exe, [string[]]$pre = @())
+    $bits = & $exe @pre -c "import struct; print(struct.calcsize('P') * 8)" 2>&1
+    return "$bits".Trim()
+}
+function Assert-Venv64 {
+    param($venvPython)
+    if ((Get-PythonBits $venvPython) -eq "32") {
+        Write-Err 'This wintools-mcp environment uses 32-bit Python. Install 64-bit Python 3.10+, remove `.venv`, and re-run.'
+        exit 1
+    }
+}
+
+# The Python a venv was made from: pyvenv.cfg's "home". On Windows the venv's
+# python.exe starts this one, and this one listens
+function Get-VenvBasePython {
+    param([string]$VenvPython)
+    $cfg = Join-Path (Split-Path (Split-Path $VenvPython -Parent) -Parent) "pyvenv.cfg"
+    $line = Get-Content -LiteralPath $cfg -ErrorAction SilentlyContinue |
+        Where-Object { $_ -match '^\s*home\s*=' } | Select-Object -First 1
+    if (-not $line) { return $null }
+    return ($line -replace '^\s*home\s*=\s*', '').Trim().TrimEnd('\') + "\python.exe"
+}
+
+# The enabled inbound Block rules for any of $Programs. Cancel on the Windows
+# Security Alert writes them for the Python that listens, and a Block rule
+# wins over the installer's Allow rule
+function Get-ProgramBlockRules {
+    param([string[]]$Programs)
+    $want = @($Programs | Where-Object { $_ })
+    $found = @()
+    $rules = @(Get-NetFirewallRule -Direction Inbound -Action Block -Enabled True -ErrorAction SilentlyContinue)
+    foreach ($rule in $rules) {
+        $program = "$(($rule | Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue).Program)".Trim()
+        if (-not $program) { continue }
+        $program = [Environment]::ExpandEnvironmentVariables($program)
+        if ($want | Where-Object { $_ -ieq $program }) {
+            $found += [pscustomobject]@{ Name = $rule.Name; DisplayName = $rule.DisplayName; Program = $program }
+        }
+    }
+    return $found
+}
+
+# Where clients reach wintools-mcp through the SIFT gateway. With no SIFT
+# address from this run, the placeholders stay
+function Get-GatewayWintoolsUrl {
+    param([string]$Scheme, [string]$GatewayIp, [string]$GatewayPortText)
+    if (-not $GatewayIp) { return "http://SIFT_IP:4508/mcp/wintools-mcp" }
+    if (-not $GatewayPortText) { $GatewayPortText = "4508" }
+    return "${Scheme}://${GatewayIp}:${GatewayPortText}/mcp/wintools-mcp"
+}
 
 function Mask-ApiKey {
     param([string]$Key)
@@ -221,6 +374,85 @@ function Derive-SMBPassword {
     $dk = $deriv.GetBytes(32)
     $deriv.Dispose()
     return [BitConverter]::ToString($dk).Replace("-", "").ToLower().Substring(0, 32)
+}
+
+# -- The share's drive letter, past a remembered mapping --
+# A drive letter's remembered mapping (a persistent one Windows keeps even
+# while it can't connect), by its remote path; $null when there is none
+function Get-RememberedMapping {
+    param([string]$Letter)
+    $key = "HKCU:\Network\$Letter"
+    if (-not (Test-Path $key)) { return $null }
+    try {
+        return (Get-ItemProperty -Path $key -Name RemotePath -ErrorAction Stop).RemotePath
+    } catch { return $null }
+}
+
+# The share root the last install recorded in config.yaml; $null when none
+function Get-PreviousShareRoot {
+    param([string]$ConfigPath)
+    if (-not $ConfigPath -or -not (Test-Path $ConfigPath)) { return $null }
+    $m = Select-String -Path $ConfigPath -Pattern '^share_root:\s*(\S+)' | Select-Object -First 1
+    if ($m) { return $m.Matches[0].Groups[1].Value }
+    return $null
+}
+
+# Whether a remembered mapping is Valhuntir's own earlier one: the share root
+# the last install recorded, or a Valhuntir share on this SIFT (cases, its
+# name before 0.6.4, or vhir-cases)
+function Test-OwnEarlierMapping {
+    param([string]$Target, [string]$SmbHost, [string]$PreviousShareRoot)
+    if (-not $Target) { return $false }
+    $t = $Target.Trim().TrimEnd('\').ToLowerInvariant()
+    if ($PreviousShareRoot -and $t -eq $PreviousShareRoot.Trim().TrimEnd('\').ToLowerInvariant()) {
+        return $true
+    }
+    $parts = $t.TrimStart('\').Split('\')
+    return ($parts.Count -eq 2) -and ($parts[0] -eq "$SmbHost".ToLowerInvariant()) -and
+        ($parts[1] -in @("cases", "vhir-cases"))
+}
+
+# The letter to map the share on (S: first, then T:-Z:): the first with no
+# drive and no remembered mapping, once Valhuntir's own earlier mapping is
+# removed from it. Any other remembered mapping is never removed: the search
+# moves on to the next letter, and the letters passed over are named. No
+# letter at all, or a removal that failed: no letter, and why, with the
+# command that clears it (net use would stop at its overwrite prompt).
+function Select-ShareLetter {
+    param([string]$SmbHost, [string]$PreviousShareRoot)
+    $passed = @()
+    foreach ($letter in @("S","T","U","V","W","X","Y","Z")) {
+        if (Test-Path "${letter}:\") { continue }  # a drive in use: left alone
+        $target = Get-RememberedMapping $letter
+        if (-not $target) {
+            foreach ($p in $passed) { Write-Info "$p; left as it is, using ${letter}:" }
+            return @{ Letter = $letter; Why = "" }
+        }
+        if (Test-OwnEarlierMapping $target $SmbHost $PreviousShareRoot) {
+            # net's stderr under Stop would end the installer (PowerShell 5.1):
+            # read its exit code instead
+            $global:LASTEXITCODE = -1
+            $prevEAPNet = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                $null = net use "${letter}:" /delete /y 2>&1
+            } catch {
+            } finally {
+                $ErrorActionPreference = $prevEAPNet
+            }
+            if ($global:LASTEXITCODE -eq 0) {
+                Write-Info "Removed Valhuntir's earlier mapping ${letter}: to $target"
+                foreach ($p in $passed) { Write-Info "$p; left as it is, using ${letter}:" }
+                return @{ Letter = $letter; Why = "" }
+            }
+            return @{ Letter = $null; Why = "${letter}: still holds Valhuntir's earlier mapping to $target, which couldn't be removed; remove it (net use ${letter}: /delete /y) and run the installer again" }
+        }
+        $passed += "${letter}: is remembered as a mapping to $target, which isn't Valhuntir's (to remove it: net use ${letter}: /delete)"
+    }
+    if ($passed) {
+        return @{ Letter = $null; Why = ($passed -join "; ") + "; remove one, or map the share by hand" }
+    }
+    return @{ Letter = $null; Why = "no available drive letter (S-Z)" }
 }
 
 function Set-StaticIP {
@@ -313,8 +545,102 @@ function Validate-Port {
     }
 }
 
+function ConvertTo-GatewayPin {
+    # The fingerprint as 'vhir setup join-code' prints it: 64 hex digits;
+    # colons, spaces and case don't matter
+    param([string]$Value)
+    $pin = ($Value -replace '[:\s]', '').ToLowerInvariant()
+    if ($pin -notmatch '^[0-9a-f]{64}$') {
+        throw "-GatewayCertSha256 must be the 64 hex digits 'vhir setup join-code' printed (got '$Value')"
+    }
+    return $pin
+}
+
+function Invoke-VhirGateway {
+    # One HTTPS call to the SIFT gateway that accepts only the certificate
+    # whose SHA-256 is the pin join-code printed: the gateway's CA isn't in
+    # this machine's trust store. The check belongs to this call's client
+    # only, never to the process (no ServicePointManager state). A C#
+    # delegate, because a script block can't run on .NET's TLS thread under
+    # Windows PowerShell 5.1. Returns the status and the body. A certificate
+    # that isn't the pinned one throws an AuthenticationException naming
+    # both fingerprints, and nothing is sent.
+    param([string]$Uri, [string]$Pin, [string]$Method = "GET", [string]$Body = "", [int]$TimeoutSec = 30)
+    $expected = ConvertTo-GatewayPin $Pin
+    if (-not ([System.Management.Automation.PSTypeName]'VhirGatewayPin').Type) {
+        Add-Type -AssemblyName System.Net.Http
+        $typeArgs = @{ TypeDefinition = @"
+    using System;
+    using System.Net.Http;
+    using System.Net.Security;
+    using System.Security.Cryptography;
+    using System.Security.Cryptography.X509Certificates;
+    public class VhirGatewayPin {
+        private readonly string expected;
+        public string Seen = "";
+        public VhirGatewayPin(string pin) { expected = pin; }
+        public bool Check(HttpRequestMessage request, X509Certificate2 cert, X509Chain chain, SslPolicyErrors errors) {
+            if (cert == null) { return false; }
+            using (SHA256 sha = SHA256.Create()) {
+                Seen = BitConverter.ToString(sha.ComputeHash(cert.GetRawCertData())).Replace("-", "").ToLowerInvariant();
+            }
+            return Seen == expected;
+        }
+        public Func<HttpRequestMessage, X509Certificate2, X509Chain, SslPolicyErrors, bool> Callback() { return Check; }
+    }
+"@ }
+        # Windows PowerShell compiles against the loaded System.Net.Http;
+        # PowerShell 7 already references it
+        if ($PSVersionTable.PSEdition -ne "Core") {
+            $typeArgs.ReferencedAssemblies = @([System.Net.Http.HttpClient].Assembly.Location)
+        }
+        Add-Type @typeArgs
+    }
+    $pinner = [VhirGatewayPin]::new($expected)
+    $handler = [System.Net.Http.HttpClientHandler]::new()
+    $handler.ServerCertificateCustomValidationCallback = $pinner.Callback()
+    $client = [System.Net.Http.HttpClient]::new($handler)
+    try {
+        $client.Timeout = [TimeSpan]::FromSeconds($TimeoutSec)
+        try {
+            if ($Method -eq "POST") {
+                $content = [System.Net.Http.StringContent]::new($Body, [System.Text.Encoding]::UTF8, "application/json")
+                $response = $client.PostAsync($Uri, $content).GetAwaiter().GetResult()
+            } else {
+                $response = $client.GetAsync($Uri).GetAwaiter().GetResult()
+            }
+        } catch {
+            if ($pinner.Seen -and $pinner.Seen -ne $expected) {
+                throw [System.Security.Authentication.AuthenticationException]::new(
+                    "The SIFT gateway's certificate isn't the one join-code printed " +
+                    "(expected $expected, got $($pinner.Seen)). Re-run ``vhir setup join-code`` " +
+                    "on the SIFT and use its command.")
+            }
+            throw
+        }
+        $text = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+        return [pscustomobject]@{ StatusCode = [int]$response.StatusCode; Content = $text }
+    } finally {
+        $client.Dispose()
+    }
+}
+
+function Test-TlsTrustFailure {
+    # True when an https call failed on the certificate: Windows PowerShell
+    # says TrustFailure, PowerShell 7 has an AuthenticationException inside
+    param($Exception)
+    for ($e = $Exception; $e; $e = $e.InnerException) {
+        if ($e -is [System.Security.Authentication.AuthenticationException]) { return $true }
+        if ($e -is [System.Net.WebException] -and $e.Status -eq [System.Net.WebExceptionStatus]::TrustFailure) { return $true }
+    }
+    return $false
+}
+
 Validate-Port $Port "Port"
 if ($GatewayPort) { Validate-Port $GatewayPort "GatewayPort" }
+if ($GatewayCertSha256) {
+    try { $null = ConvertTo-GatewayPin $GatewayCertSha256 } catch { Write-Err "$_"; exit 1 }
+}
 
 # =============================================================================
 # Uninstall
@@ -491,11 +817,14 @@ if ($Update) {
         Write-Err "Python venv not found at $venvDir"
         exit 1
     }
+    Assert-Venv64 $venvPython  # the environment pip will run in
 
-    # 1. Update source
+    # 1. Update source. A ZIP install (no .git) without git updates from the
+    # same download the install uses; a git checkout updates with git
     $hasGit = Get-Command git -ErrorAction SilentlyContinue
-    if (-not $hasGit) {
-        Write-Err "Git is required for updates. Install it with: winget install Git.Git"
+    $zipUpdate = -not $hasGit -and -not (Test-Path (Join-Path $wintoolsDir ".git"))
+    if (-not $hasGit -and -not $zipUpdate) {
+        Write-Err "$wintoolsDir is a git checkout, and git isn't installed. Install it with: winget install Git.Git"
         Write-Info "After installing, close and reopen PowerShell, then re-run -Update."
         exit 1
     }
@@ -514,7 +843,46 @@ if ($Update) {
         $isGitRepo = ($LASTEXITCODE -eq 0)
     }
 
-    if (-not $isGitRepo) {
+    if ($zipUpdate -and $env:WINTOOLS_SETUP_RERUN) {
+        Write-Ok "Source updated by the run that started this one"
+    } elseif ($zipUpdate) {
+        # The download is checked before anything changes: a failed one leaves
+        # the installed wintools-mcp as it was. Then the new tree is mirrored
+        # over the old one: files it no longer has go, and this install's own
+        # .venv and config.yaml stay
+        $zipUrl = "https://github.com/AppliedIR/wintools-mcp/archive/refs/heads/main.zip"
+        $stage = Join-Path ([IO.Path]::GetTempPath()) "wintools-update-$([guid]::NewGuid())"
+        $zipPath = "$stage.zip"
+        $newTree = Join-Path $stage "wintools-mcp-main"
+        Write-Info "git isn't installed: downloading wintools-mcp as a ZIP..."
+        try {
+            Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -UseBasicParsing -TimeoutSec 120 -ErrorAction Stop
+            Expand-Archive -Path $zipPath -DestinationPath $stage -Force -ErrorAction Stop
+            if (-not (Test-Path (Join-Path $newTree "pyproject.toml"))) {
+                throw "the download has no wintools-mcp-main\pyproject.toml"
+            }
+        } catch {
+            Remove-Item $zipPath, $stage -Recurse -Force -ErrorAction SilentlyContinue
+            Write-Err "Could not download wintools-mcp from ${zipUrl}: $_"
+            Write-Info "Nothing was changed: the installed wintools-mcp is as it was. Check the network and re-run -Update."
+            Pop-Location
+            $ErrorActionPreference = "Stop"
+            exit 1
+        }
+        $copyOutput = & robocopy $newTree $wintoolsDir /MIR /XD (Join-Path $wintoolsDir ".venv") `
+            /XF (Join-Path $wintoolsDir "config.yaml") /R:3 /W:2 /NP /NFL /NDL /NJH /NJS 2>&1
+        $copyCode = $LASTEXITCODE
+        Remove-Item $zipPath, $stage -Recurse -Force -ErrorAction SilentlyContinue
+        if ($copyCode -ge 8) {  # robocopy: 0-7 is success, 8 and up a failure
+            Write-Err "Could not copy the update into $wintoolsDir (robocopy exit $copyCode):"
+            $copyOutput | Where-Object { "$_".Trim() } | Select-Object -Last 20 | ForEach-Object { Write-Host "  $_" }
+            Write-Info "Some files may be updated and some not. Fix the problem above and re-run -Update."
+            Pop-Location
+            $ErrorActionPreference = "Stop"
+            exit 1
+        }
+        Write-Ok "Source updated"
+    } elseif (-not $isGitRepo) {
         # ZIP-based install or partial conversion. Set up git from scratch.
         Write-Info "No git repo found. Converting to git clone for future updates..."
         $null = git init 2>&1
@@ -539,7 +907,8 @@ if ($Update) {
         $status = git status --porcelain 2>&1
         # Filter untracked files (??) -- they never conflict with git pull
         $modified = $status | Where-Object { $_ -notmatch '^\?\?' }
-        if ($modified) {
+        # A re-run: the setup that started it showed these and had a yes
+        if ($modified -and -not $env:WINTOOLS_SETUP_RERUN) {
             Write-Warn "Working tree has uncommitted changes:"
             $modified | ForEach-Object { Write-Host "  $_" -ForegroundColor Yellow }
             if (-not (Read-YesNo "Continue anyway? (changes may cause merge conflicts)" $false)) {
@@ -578,16 +947,24 @@ if ($Update) {
     Pop-Location
     $ErrorActionPreference = "Stop"
 
+    # The installed setup-windows.ps1 does the rest when it isn't this one
+    $installedScript = Join-Path (Join-Path $wintoolsDir "scripts") "setup-windows.ps1"
+    if (Test-NewSetupScript $installedScript) {
+        Start-SetupScript $installedScript $startParams
+    }
+
     # 2. Reinstall package
     Write-Info "Reinstalling wintools-mcp..."
     $prevEAP = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
+    $pipOutput = @()
     try {
-        $null = & $venvPython -m pip install --progress-bar off -e $wintoolsDir 2>&1
+        $pipOutput = & $venvPython -m pip install --progress-bar off -e $wintoolsDir 2>&1
         if ($LASTEXITCODE -ne 0) { throw "pip install failed (exit $LASTEXITCODE)" }
         Write-Ok "Package reinstalled"
     } catch {
         Write-Err "pip install failed: $_"
+        Write-OutputTail $pipOutput
         exit 1
     } finally {
         $ErrorActionPreference = $prevEAP
@@ -596,11 +973,13 @@ if ($Update) {
     # 3. Reinstall FK if present (local copy or from sift-mcp repo)
     $fkDir = Join-Path $InstallDir "forensic-knowledge"
     $githubOrg = "https://github.com/AppliedIR"
+    $pipOutput = @()
     if (Test-Path $fkDir) {
+        Write-Info "Reinstalling forensic-knowledge from $fkDir..."
         $prevEAP = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
         try {
-            $null = & $venvPython -m pip install --progress-bar off -e $fkDir 2>&1
+            $pipOutput = & $venvPython -m pip install --progress-bar off -e $fkDir 2>&1
             if ($LASTEXITCODE -ne 0) { throw "pip install failed (exit $LASTEXITCODE)" }
             $null = & $venvPython -c "import forensic_knowledge" 2>&1
             if ($LASTEXITCODE -eq 0) {
@@ -610,15 +989,17 @@ if ($Update) {
             }
         } catch {
             Write-Warn "FK reinstall failed (non-fatal)"
+            Write-OutputTail $pipOutput
         } finally {
             $ErrorActionPreference = $prevEAP
         }
     } else {
         # Install FK from GitHub archive URL -- no git required
+        Write-Info "Updating forensic-knowledge from the sift-mcp repository; this can take a few minutes..."
         $prevEAP = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
         try {
-            $null = & $venvPython -m pip install --progress-bar off --no-cache-dir --force-reinstall `
+            $pipOutput = & $venvPython -m pip install --progress-bar off --no-cache-dir --force-reinstall `
                 "forensic-knowledge @ ${githubOrg}/sift-mcp/archive/refs/heads/main.zip#subdirectory=packages/forensic-knowledge" 2>&1
             if ($LASTEXITCODE -ne 0) { throw "FK install failed (exit $LASTEXITCODE)" }
             $null = & $venvPython -c "import forensic_knowledge" 2>&1
@@ -629,6 +1010,7 @@ if ($Update) {
             }
         } catch {
             Write-Warn "FK update failed (non-fatal): $_"
+            Write-OutputTail $pipOutput
         } finally {
             $ErrorActionPreference = $prevEAP
         }
@@ -670,7 +1052,8 @@ if ($Update) {
                     -DontStopIfGoingOnBatteries `
                     -StartWhenAvailable `
                     -RestartCount 3 `
-                    -RestartInterval (New-TimeSpan -Minutes 1)
+                    -RestartInterval (New-TimeSpan -Minutes 1) `
+                    -ExecutionTimeLimit ([TimeSpan]::Zero)
                 Register-ScheduledTask `
                     -TaskName $currentTaskName `
                     -Action $action `
@@ -681,6 +1064,15 @@ if ($Update) {
                     -Description "Valhuntir wintools-mcp forensic tool server" -ErrorAction Stop | Out-Null
                 Write-Ok "Scheduled task renamed to '$currentTaskName'"
                 $taskName = $currentTaskName
+            }
+            # Older installs kept the default 3-day time limit, which stops wintools
+            try {
+                $existing = Get-ScheduledTask -TaskName $taskName -ErrorAction Stop
+                $existing.Settings.ExecutionTimeLimit = "PT0S"
+                Set-ScheduledTask -InputObject $existing -ErrorAction Stop | Out-Null
+                Write-Ok "Scheduled task time limit removed"
+            } catch {
+                Write-Warn "Could not remove the scheduled task's time limit: $_"
             }
             Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
             Start-ScheduledTask -TaskName $taskName -ErrorAction Stop
@@ -698,7 +1090,8 @@ if ($Update) {
                     -DontStopIfGoingOnBatteries `
                     -StartWhenAvailable `
                     -RestartCount 3 `
-                    -RestartInterval (New-TimeSpan -Minutes 1)
+                    -RestartInterval (New-TimeSpan -Minutes 1) `
+                    -ExecutionTimeLimit ([TimeSpan]::Zero)
                 Register-ScheduledTask `
                     -TaskName $currentTaskName `
                     -Action $action `
@@ -730,7 +1123,7 @@ if ($Update) {
             $watchdogScheme = "http"
             if (Test-Path $wintoolsConfigPath) {
                 $cfg = Get-Content $wintoolsConfigPath -Raw -ErrorAction SilentlyContinue
-                if ($cfg -match 'tls_certfile:' -or $cfg -match 'ssl_certfile:') {
+                if ($cfg -match '(?m)^\s*(tls_|ssl_)?certfile:') {
                     $watchdogScheme = "https"
                 }
             }
@@ -793,7 +1186,8 @@ if ($Update) {
                 $watchdogSettings = New-ScheduledTaskSettingsSet `
                     -AllowStartIfOnBatteries `
                     -DontStopIfGoingOnBatteries `
-                    -StartWhenAvailable
+                    -StartWhenAvailable `
+                    -ExecutionTimeLimit ([TimeSpan]::Zero)
                 Register-ScheduledTask `
                     -TaskName $watchdogTaskName `
                     -Action $watchdogAction `
@@ -806,6 +1200,15 @@ if ($Update) {
             } catch {
                 Write-Warn "Could not register watchdog task: $_"
             }
+        }
+    } else {
+        # Older installs kept the default 3-day time limit on the watchdog too
+        try {
+            $watchdogExists.Settings.ExecutionTimeLimit = "PT0S"
+            Set-ScheduledTask -InputObject $watchdogExists -ErrorAction Stop | Out-Null
+            Write-Ok "Watchdog task time limit removed"
+        } catch {
+            Write-Warn "Could not remove the watchdog task's time limit: $_"
         }
     }
 
@@ -912,25 +1315,37 @@ Write-Header "Phase 1: Prerequisites"
 
 # Python 3.10+
 $pythonCmd = $null
+$not64 = $null  # a 3.10+ interpreter that isn't 64-bit
 foreach ($cmd in @("python", "python3", "py -3")) {
     try {
-        $ver = & ($cmd.Split(" ")[0]) @($cmd.Split(" ") | Select-Object -Skip 1) -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')" 2>&1
+        $exe = $cmd.Split(" ")[0]
+        $pre = @($cmd.Split(" ") | Select-Object -Skip 1)
+        $ver = & $exe @pre -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')" 2>&1
         if ($ver) {
             $parts = $ver.Split(".")
             $major = [int]$parts[0]
             $minor = [int]$parts[1]
             if ($major -gt 3 -or ($major -eq 3 -and $minor -ge 10)) {
-                $pythonCmd = $cmd
-                Write-Ok "Python $ver"
-                break
+                $bits = Get-PythonBits $exe $pre
+                if ($bits -eq "64") {
+                    $pythonCmd = $cmd
+                    Write-Ok "Python $ver (64-bit)"
+                    break
+                }
+                if (-not $not64) { $not64 = "Python $ver ($bits-bit, '$cmd')" }
             }
         }
     } catch { }
 }
 
 if (-not $pythonCmd) {
-    Write-Err "Python 3.10+ not found"
-    Write-Host "  Install from: https://www.python.org/downloads/"
+    if ($not64) {
+        Write-Err "64-bit Python 3.10+ required (found only $not64)"
+        Write-Host "  Install the 64-bit (x86-64) installer from: https://www.python.org/downloads/windows/"
+    } else {
+        Write-Err "Python 3.10+ not found"
+        Write-Host "  Install from: https://www.python.org/downloads/"
+    }
     Write-Host "  Or via winget: winget install Python.Python.3.12"
     exit 1
 }
@@ -964,7 +1379,7 @@ if ($hasGit) {
     try { $gitVer = (git --version 2>&1) -replace "git version ", "" } catch { $gitVer = "unknown" }
     Write-Ok "git $gitVer"
 } else {
-    Write-Info "git not found -- will download as ZIP (updates require git)"
+    Write-Info "git not found -- will download as ZIP"
 }
 
 # .NET Runtime (for Zimmerman tools)
@@ -1065,9 +1480,168 @@ $githubOrg = "https://github.com/AppliedIR"
 $wintoolsDir = Join-Path $InstallDir "wintools-mcp"
 $wintoolsConfigPath = Join-Path $wintoolsDir "config.yaml"
 
-# Helper: download a repo as ZIP (no git required)
+$wintoolsOldDir = "$wintoolsDir.old"
+
+function Get-ChildProcesses {
+    # The processes `$Parents` started (a venv's python.exe is a launcher
+    # that starts the base interpreter)
+    param($Parents)
+    $ids = @($Parents | ForEach-Object { $_.Id })
+    @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+        Where-Object { $ids -contains $_.ParentProcessId } |
+        ForEach-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue })
+}
+
+function Stop-WintoolsProcesses {
+    # The running wintools-mcp's python processes and the ones they started,
+    # waited on until they exit; returns whether any was stopped
+    $procs = @(Get-Process python*, pythonw* -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -and $_.Path -like "*wintools*" })
+    if (-not $procs) { return $false }
+    $all = @($procs) + @(Get-ChildProcesses $procs)
+    $all | Stop-Process -Force -ErrorAction SilentlyContinue
+    $all | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue
+    return $true
+}
+
+function Stop-WintoolsLoop {
+    # A start-wintools.ps1 started by hand restarts the server whenever it
+    # exits, so it's stopped first; returns whether one was
+    $loops = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+        Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -and
+                       $_.CommandLine -like "*start-wintools.ps1*" })
+    if (-not $loops) { return $false }
+    foreach ($l in $loops) { Stop-Process -Id $l.ProcessId -Force -ErrorAction SilentlyContinue }
+    foreach ($l in $loops) { Wait-Process -Id $l.ProcessId -Timeout 30 -ErrorAction SilentlyContinue }
+    return $true
+}
+
+$wintoolsWatchdogTask = "Valhuntir wintools-mcp watchdog"
+$script:wintoolsPaused = $null
+$script:wintoolsSwap = $null
+
+function Suspend-WintoolsService {
+    # Right before the folder is swapped: the scheduled tasks (the server and
+    # its watchdog) are disabled, so the watchdog's trigger can't start the
+    # server, and stay so until the new environment is built; their running
+    # instances are stopped, then a hand-started loop, then the processes, each
+    # waited on: a folder whose files are in use can't be renamed.
+    # Resume-WintoolsService undoes it.
+    $paused = @{ Disabled = @(); Running = @(); Loop = $false; Processes = $false }
+    $script:wintoolsPaused = $paused
+    foreach ($name in @("Valhuntir wintools-mcp", "ValiHuntIR wintools-mcp", "AIIR wintools-mcp",
+                        $wintoolsWatchdogTask)) {
+        $task = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+        if (-not $task) { continue }
+        if ($task.State -ne "Disabled") {
+            try {
+                $null = Disable-ScheduledTask -TaskName $name -ErrorAction Stop
+                $paused.Disabled += $name
+            } catch {
+                Write-Warn "Could not disable the scheduled task '$name' for the update: $_"
+            }
+        }
+        if ($task.State -eq "Running") {
+            Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+            $paused.Running += $name
+        }
+    }
+    $paused.Loop = Stop-WintoolsLoop
+    $paused.Processes = Stop-WintoolsProcesses
+}
+
+function Resume-WintoolsService {
+    # Re-enables the tasks Suspend-WintoolsService disabled that still exist;
+    # with -Restart (the previous wintools-mcp is in place again), also starts
+    # the server it stopped
+    param([switch]$Restart)
+    $paused = $script:wintoolsPaused
+    if (-not $paused) { return }
+    $script:wintoolsPaused = $null
+    foreach ($name in $paused.Disabled) {
+        if (-not (Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue)) { continue }
+        try {
+            $null = Enable-ScheduledTask -TaskName $name -ErrorAction Stop
+        } catch {
+            Write-Warn "Could not re-enable the scheduled task '$name': $_. Enable it in Task Scheduler."
+        }
+    }
+    if (-not $Restart) { return }
+    $servers = @($paused.Running | Where-Object { $_ -ne $wintoolsWatchdogTask })
+    foreach ($name in $servers) {
+        try {
+            Start-ScheduledTask -TaskName $name -ErrorAction Stop
+            Write-Info "wintools-mcp restarted (scheduled task '$name')"
+        } catch {
+            Write-Warn "Could not restart the scheduled task '$name': $_"
+        }
+    }
+    if (-not $servers -and ($paused.Loop -or $paused.Processes)) {
+        $startup = Join-Path $InstallDir "start-wintools.ps1"
+        if (Test-Path $startup) {
+            Start-Process -FilePath "powershell.exe" -WindowStyle Hidden `
+                -ArgumentList "-ExecutionPolicy Bypass -WindowStyle Hidden -File `"$startup`""
+            Write-Info "wintools-mcp restarted ($startup)"
+        } else {
+            Write-Warn "wintools-mcp was stopped for the update and isn't running; start it again."
+        }
+    }
+}
+
+function Rename-WithRetry {
+    # A rename, tried again for a few seconds: an antivirus scan or a process
+    # that is slow to exit can hold a file briefly
+    param([string]$Path, [string]$NewName)
+    for ($i = 1; ; $i++) {
+        try {
+            Rename-Item -Path $Path -NewName $NewName -ErrorAction Stop
+            return
+        } catch {
+            if ($i -ge 5) { throw }
+            Start-Sleep -Seconds 2
+        }
+    }
+}
+
+function Undo-WintoolsSwap {
+    # The update failed before its environment was built: the new tree goes,
+    # the previous wintools-mcp comes back from .old, and its server starts again
+    $old = $script:wintoolsSwap
+    $script:wintoolsSwap = $null
+    try {
+        if (Test-Path $wintoolsDir) { Remove-Item $wintoolsDir -Recurse -Force -ErrorAction Stop }
+        Rename-WithRetry $old (Split-Path $wintoolsDir -Leaf)
+    } catch {
+        Write-Err "The update failed, and the previous wintools-mcp couldn't be put back: $_"
+        if (Test-Path $wintoolsDir) {
+            Write-Host "  The new one is still at $wintoolsDir and the previous one at ${old}: keep the one that works as $wintoolsDir, remove the other, and re-run." -ForegroundColor Yellow
+        } else {
+            Write-Host "  It is at $old; the next run puts it back." -ForegroundColor Yellow
+        }
+        Resume-WintoolsService
+        return
+    }
+    Write-Warn "The update failed: the previous wintools-mcp is back in $wintoolsDir"
+    Resume-WintoolsService -Restart
+}
+
+function Complete-WintoolsSwap {
+    # The new wintools-mcp's environment is built: the previous one goes
+    $old = $script:wintoolsSwap
+    $script:wintoolsSwap = $null
+    try {
+        Remove-Item $old -Recurse -Force -ErrorAction Stop
+    } catch {
+        Write-Warn "Could not remove the previous wintools-mcp at ${old}: $_. Remove it before the next update."
+    }
+}
+
+# Helper: download a repo as ZIP (no git required). An existing $DestDir is
+# swapped, never deleted: once the new tree is extracted, $BeforeReplace runs,
+# $DestDir becomes "$DestDir.old" and the new tree takes its place. Returns
+# the old folder's path ("" when there was none).
 function Get-RepoAsZip {
-    param([string]$RepoName, [string]$DestDir)
+    param([string]$RepoName, [string]$DestDir, [scriptblock]$BeforeReplace, [scriptblock]$AfterExtract)
     $zipUrl = "$githubOrg/$RepoName/archive/refs/heads/main.zip"
     $zipPath = Join-Path $InstallDir "$RepoName.zip"
     $extractedDir = Join-Path $InstallDir "$RepoName-main"
@@ -1085,44 +1659,115 @@ function Get-RepoAsZip {
         throw "Extract failed for $RepoName`: $_"
     }
     Remove-Item $zipPath -ErrorAction SilentlyContinue
-    if (Test-Path $extractedDir) {
-        if (Test-Path $DestDir) { Remove-Item $DestDir -Recurse -Force }
-        Rename-Item $extractedDir $DestDir
-    } else {
+    if (-not (Test-Path $extractedDir)) {
         throw "Expected directory $extractedDir not found after extraction"
+    }
+    # $AfterExtract returning true: the download isn't used, nothing is swapped
+    if ($AfterExtract -and (& $AfterExtract $extractedDir)) {
+        Remove-Item $extractedDir -Recurse -Force -ErrorAction SilentlyContinue
+        return ""
+    }
+    $leaf = Split-Path $DestDir -Leaf
+    if (-not (Test-Path $DestDir)) {
+        Rename-WithRetry $extractedDir $leaf
+        return ""
+    }
+    if ($BeforeReplace) { & $BeforeReplace }
+    $old = "$DestDir.old"
+    try {
+        Rename-WithRetry $DestDir (Split-Path $old -Leaf)
+    } catch {
+        Remove-Item $extractedDir -Recurse -Force -ErrorAction SilentlyContinue
+        throw "$DestDir is in use, so it was left as it is ($_)"
+    }
+    try {
+        Rename-WithRetry $extractedDir $leaf
+    } catch {
+        $why = $_
+        try {
+            Rename-WithRetry $old $leaf
+        } catch {
+            throw "the new $RepoName couldn't be put in place ($why), and the previous one is left at ${old}: the next run puts it back"
+        }
+        Remove-Item $extractedDir -Recurse -Force -ErrorAction SilentlyContinue
+        throw "the new $RepoName couldn't be put in place, so the previous one was kept ($why)"
+    }
+    return $old
+}
+
+# An update that stopped partway can leave the previous wintools-mcp as .old
+if (Test-Path $wintoolsOldDir) {
+    if (-not (Test-Path $wintoolsDir)) {
+        Rename-WithRetry $wintoolsOldDir (Split-Path $wintoolsDir -Leaf)
+        Write-Ok "Put back the wintools-mcp an earlier update left at $wintoolsOldDir"
+    } else {
+        Write-Err "Both $wintoolsDir and $wintoolsOldDir exist: an earlier update didn't finish"
+        Write-Host "  Keep the one that works as $wintoolsDir, remove the other, and re-run." -ForegroundColor Yellow
+        exit 1
     }
 }
 
+# A new setup-windows.ps1 from the fetch runs with this run's options, the
+# acknowledgment and the install directory included, so neither is asked again
+$rerunParams = $startParams.Clone()
+$rerunParams["AcknowledgeSecurityHole"] = $true
+$rerunParams["InstallDir"] = $InstallDir
+$script:newSetupScript = $null
+
 # Clone or download wintools-mcp
 $cloneOk = $false
+$gitFetched = $false  # a clone or pull that worked: the code is current
 if ($hasGit) {
     $prevEAP = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
         if (Test-Path $wintoolsDir) {
             Write-Info "Directory exists, pulling latest..."
+            $pullError = ""
             Push-Location $wintoolsDir
             try {
-                $null = & git pull --quiet 2>&1
-                if ($LASTEXITCODE -ne 0) {
-                    Write-Warn "git pull failed (exit $LASTEXITCODE). Using existing code."
+                $pullOutput = & git pull --quiet 2>&1
+                $pullCode = $LASTEXITCODE
+                if ($pullCode -ne 0) {
+                    $gitSaid = @($pullOutput | ForEach-Object {
+                        if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { "$_" }
+                    } | Where-Object { "$_".Trim() } | Select-Object -First 8)
+                    if ($gitSaid) {
+                        $pullError = (@("git pull failed (exit ${pullCode}):") + $gitSaid) -join "`n    "
+                    } else {
+                        $pullError = "git pull failed (exit $pullCode) and printed nothing"
+                    }
                 } else {
                     $cloneOk = $true
+                    $gitFetched = $true
                 }
             } catch {
-                Write-Warn "Could not update (network issue?). Using existing code."
+                $pullError = "git pull didn't run: $_"
             } finally {
                 Pop-Location
             }
-            # Even if pull failed, existing dir may have usable code
-            if (-not $cloneOk -and (Test-Path (Join-Path $wintoolsDir "pyproject.toml"))) {
-                Write-Info "Existing source appears usable, continuing with current version"
-                $cloneOk = $true
+            # A failed update stops the run: setting up the old code is a choice
+            if ($pullError) {
+                Write-Err "Couldn't update the wintools-mcp at $wintoolsDir"
+                Write-Host "  $pullError"
+                $useOld = [bool]$ContinueWithoutUpdate
+                if (-not $useOld) {
+                    # A host that can't prompt (powershell -NonInteractive) throws: that's a No
+                    try { $useOld = Read-YesNo "Set up the wintools-mcp already there, without the update?" $false } catch { $useOld = $false }
+                }
+                if ($useOld) {
+                    Write-Warn "Continuing with the wintools-mcp already at $wintoolsDir, not updated"
+                    if (Test-Path (Join-Path $wintoolsDir "pyproject.toml")) { $cloneOk = $true }
+                } else {
+                    Write-Host "  Fix the problem above and re-run, or re-run with -ContinueWithoutUpdate to set up the code already there." -ForegroundColor Yellow
+                    exit 1
+                }
             }
         } else {
             $null = & git clone --quiet "$githubOrg/wintools-mcp.git" $wintoolsDir 2>&1
             if ($LASTEXITCODE -ne 0) { throw "git clone failed (exit $LASTEXITCODE)" }
             $cloneOk = $true
+            $gitFetched = $true
         }
     } catch {
         Write-Warn "git clone failed, falling back to ZIP download"
@@ -1130,52 +1775,111 @@ if ($hasGit) {
         $ErrorActionPreference = $prevEAP
     }
 }
+if ($gitFetched) {
+    $fetchedScript = Join-Path (Join-Path $wintoolsDir "scripts") "setup-windows.ps1"
+    if (Test-NewSetupScript $fetchedScript) {
+        Start-SetupScript $fetchedScript $rerunParams
+    }
+}
 if (-not $cloneOk) {
+    # The download swaps the folder: the previous one is kept as
+    # wintools-mcp.old until the new one's environment is built below
+    if (Test-Path $wintoolsDir) {
+        Write-Info "Directory exists, re-downloading..."
+    }
+    $handedOver = $false  # to the rollback window below
     try {
-        if (Test-Path $wintoolsDir) {
-            Write-Info "Directory exists, re-downloading..."
+        # A download with a new setup-windows.ps1 replaces nothing: a copy of
+        # that script runs instead (below), and it downloads again
+        $script:wintoolsSwap = Get-RepoAsZip "wintools-mcp" $wintoolsDir -BeforeReplace { Suspend-WintoolsService } -AfterExtract {
+            param($tree)
+            $new = Join-Path (Join-Path $tree "scripts") "setup-windows.ps1"
+            if (-not (Test-NewSetupScript $new)) { return $false }
+            $script:newSetupScript = Join-Path ([IO.Path]::GetTempPath()) "wintools-setup-$([guid]::NewGuid()).ps1"
+            Copy-Item -LiteralPath $new -Destination $script:newSetupScript
+            return $true
         }
-        Get-RepoAsZip "wintools-mcp" $wintoolsDir
-        Write-Ok "wintools-mcp downloaded"
+        if (-not $script:newSetupScript) { Write-Ok "wintools-mcp downloaded" }
+        $handedOver = $true
     } catch {
-        Write-Err "Failed to download wintools-mcp"
+        Write-Err "Failed to download wintools-mcp: $_"
         exit 1
+    } finally {
+        # a failure, or a Ctrl+C, before the window
+        if (-not $handedOver) {
+            if (Test-Path $wintoolsDir) {
+                Resume-WintoolsService -Restart  # the previous one is in place: as it was
+            } else {
+                Resume-WintoolsService
+            }
+        }
+    }
+    if ($script:newSetupScript) {
+        Start-SetupScript $script:newSetupScript $rerunParams -RemoveAfter
     }
 }
 
-# Create venv and install
+# Create venv and install. After a swap, the rollback window: until the
+# environment is built (venv and pip), any failure (a Ctrl+C too) puts the
+# previous wintools-mcp back and starts it again; after it, the previous one
+# goes. Either way the tasks are enabled again as the window closes.
 $venvDir = Join-Path $wintoolsDir ".venv"
 $venvPython = Join-Path $venvDir "Scripts\python.exe"
+$installed = $false
+try {
+    if ($script:wintoolsSwap) {  # the examiner's config.yaml (its API key) comes along
+        $oldConfig = Join-Path $script:wintoolsSwap "config.yaml"
+        if (Test-Path $oldConfig) {
+            try {
+                Copy-Item $oldConfig $wintoolsConfigPath -Force -ErrorAction Stop
+            } catch {
+                Write-Err "Could not carry config.yaml over to the new wintools-mcp: $_"
+                exit 1
+            }
+        }
+    }
 
-if (-not (Test-Path $venvDir)) {
-    try {
-        & ($pythonCmd.Split(" ")[0]) @($pythonCmd.Split(" ") | Select-Object -Skip 1) -m venv $venvDir
-    } catch {
-        Write-Err "Failed to create Python virtual environment"
+    if (-not (Test-Path $venvDir)) {
+        try {
+            & ($pythonCmd.Split(" ")[0]) @($pythonCmd.Split(" ") | Select-Object -Skip 1) -m venv $venvDir
+        } catch {
+            Write-Err "Failed to create Python virtual environment"
+            exit 1
+        }
+    }
+    if (-not (Test-Path $venvPython)) {
+        Write-Err "Virtual environment created but python.exe not found at: $venvPython"
         exit 1
     }
-}
-if (-not (Test-Path $venvPython)) {
-    Write-Err "Virtual environment created but python.exe not found at: $venvPython"
-    exit 1
-}
+    Assert-Venv64 $venvPython  # a .venv kept from an earlier install too
 
-$prevEAP = $ErrorActionPreference
-$ErrorActionPreference = "Continue"
-try { $null = & $venvPython -m pip install --progress-bar off --upgrade pip 2>&1 } catch { }
-finally { $ErrorActionPreference = $prevEAP }
+    Write-Info "Updating pip in wintools-mcp's environment..."
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try { $null = & $venvPython -m pip install --progress-bar off --upgrade pip 2>&1 } catch { }
+    finally { $ErrorActionPreference = $prevEAP }
 
-# Install wintools-mcp without FK first (always works)
-$prevEAP = $ErrorActionPreference
-$ErrorActionPreference = "Continue"
-try {
-    $null = & $venvPython -m pip install --progress-bar off -e "$wintoolsDir" 2>&1
-    if ($LASTEXITCODE -ne 0) { throw "pip install failed (exit $LASTEXITCODE)" }
-} catch {
-    Write-Err "Failed to install wintools-mcp"
-    exit 1
+    # Install wintools-mcp without FK first (always works)
+    Write-Info "Installing wintools-mcp's Python packages; this can take several minutes..."
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $pipOutput = @()
+    try {
+        $pipOutput = & $venvPython -m pip install --progress-bar off -e "$wintoolsDir" 2>&1
+        if ($LASTEXITCODE -ne 0) { throw "pip install failed (exit $LASTEXITCODE)" }
+    } catch {
+        Write-Err "Failed to install wintools-mcp: $_"
+        Write-OutputTail $pipOutput
+        exit 1
+    } finally {
+        $ErrorActionPreference = $prevEAP
+    }
+    $installed = $true
 } finally {
-    $ErrorActionPreference = $prevEAP
+    if ($script:wintoolsSwap) {
+        if ($installed) { Complete-WintoolsSwap } else { Undo-WintoolsSwap }
+    }
+    Resume-WintoolsService  # the window has closed: the tasks are enabled again
 }
 
 # forensic-knowledge (FK) enrichment -- optional
@@ -1201,6 +1905,7 @@ finally { $ErrorActionPreference = $prevEAP }
 if (-not $fkInstalled) {
     # First check if a local copy exists (from a previous install or manual placement)
     if (Test-Path $fkDir) {
+        Write-Info "Installing forensic-knowledge from $fkDir..."
         $prevEAP = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
         try {
@@ -1214,17 +1919,19 @@ if (-not $fkInstalled) {
     }
     # Otherwise install from sift-mcp GitHub repo subdirectory
     if (-not $fkInstalled -and $networkOk) {
-        Write-Info "Installing forensic-knowledge from sift-mcp repository..."
+        Write-Info "Installing forensic-knowledge from the sift-mcp repository; this can take a few minutes..."
         $prevEAP2 = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
+        $pipOutput = @()
         try {
-            $null = & $venvPython -m pip install --progress-bar off --no-cache-dir --force-reinstall `
+            $pipOutput = & $venvPython -m pip install --progress-bar off --no-cache-dir --force-reinstall `
                 "forensic-knowledge @ ${githubOrg}/sift-mcp/archive/refs/heads/main.zip#subdirectory=packages/forensic-knowledge" 2>&1
             if ($LASTEXITCODE -ne 0) { throw "FK install failed (exit $LASTEXITCODE)" }
             $null = & $venvPython -c "import forensic_knowledge" 2>&1
             if ($LASTEXITCODE -eq 0) { $fkInstalled = $true }
         } catch {
             Write-Warn "Could not install forensic-knowledge: $_"
+            Write-OutputTail $pipOutput
         } finally {
             $ErrorActionPreference = $prevEAP2
         }
@@ -1261,6 +1968,8 @@ if (-not $Standalone -and [string]::IsNullOrWhiteSpace($Examiner)) {
     # Valhuntir mode without -Examiner flag: defer prompt to after join so we can
     # default to the SIFT examiner name from the join response.
     $examinerDeferred = $true
+    Write-Header "Phase 3: Examiner Identity"
+    Write-Host "Asked after the join, so it can default to your SIFT examiner name." -ForegroundColor DarkGray
 } else {
     Write-Header "Phase 3: Examiner Identity"
 
@@ -1329,10 +2038,7 @@ if ($scanOutput) {
         if ($missingLine -match "(\d+) missing") { $missingCount = [int]$Matches[1] }
         if ($missingCount -gt 0) {
             Write-Host ""
-            Write-Host "  $missingCount tool(s) not found in default search paths:" -ForegroundColor Yellow
-            $scanOutput | Where-Object { $_ -match "\[MISSING\]\s+(\S+)" } | ForEach-Object {
-                if ($_ -match "\[MISSING\]\s+(\S+)") { Write-Host "    - $($Matches[1])" -ForegroundColor Yellow }
-            }
+            Write-Host "  $missingCount tool(s) marked [MISSING] above weren't found in the default search paths." -ForegroundColor Yellow
             Write-Host ""
             Write-Host "  If your tools are in non-standard locations (e.g., D:\Forensics, E:\Tools),"
             Write-Host "  enter those directories now so wintools-mcp can find them at runtime."
@@ -1380,13 +2086,13 @@ try {
 import sys
 from datetime import datetime
 from wintools_mcp.catalog import load_catalog
-from wintools_mcp.environment import find_tool
+from wintools_mcp.environment import tool_path
 
 catalog = load_catalog()
 found = []
 missing = []
 for name, td in sorted(catalog.items()):
-    path = find_tool(td.binary)
+    path = tool_path(td)
     if path:
         found.append((td.name, td.category, td.binary, path))
     else:
@@ -1621,14 +2327,25 @@ $toolPathsYaml
         $siftPort = "$GatewayPort"
         $joinCodeValue = $JoinCode
     } else {
-        # Join code first -- by the time the user has it, SIFT IP is known
-        Write-Host "  On the SIFT workstation, run: vhir setup join-code" -ForegroundColor Cyan
-        Write-Host ""
-        $joinCodeValue = Read-Prompt "Join code from SIFT workstation (blank to skip)" ""
+        # Join code first -- by the time the user has it, SIFT IP is known.
+        # A value the command line gave isn't asked for again
+        $joinCodeValue = $JoinCode
+        if (-not $joinCodeValue) {
+            Write-Host "  On the SIFT workstation, run: vhir setup join-code" -ForegroundColor Cyan
+            Write-Host ""
+            $joinCodeValue = Read-Prompt "Join code from SIFT workstation (blank to skip)" ""
+        }
 
         if ($joinCodeValue) {
+            $givenHost = $GatewayHost
             do {
-                $siftIp = Read-Prompt "SIFT workstation IP" ""
+                $fromCommandLine = [bool]$givenHost
+                if ($givenHost) {
+                    $siftIp = $givenHost
+                    $givenHost = ""  # once: if it can't be used, the address is asked for
+                } else {
+                    $siftIp = Read-Prompt "SIFT workstation IP" ""
+                }
                 if ($siftIp) {
                     # Resolve hostname to IP for firewall rules
                     if ($siftIp -notmatch '^\d{1,3}(\.\d{1,3}){3}$') {
@@ -1640,18 +2357,28 @@ $toolPathsYaml
                             } else {
                                 Write-Warn "Could not resolve '$siftIp' to an IPv4 address"
                                 $siftIp = Read-Prompt "Enter the SIFT workstation IP address directly" ""
+                                $fromCommandLine = $false
                             }
                         } catch {
                             Write-Warn "DNS resolution failed for '$siftIp': $_"
                             $siftIp = Read-Prompt "Enter the SIFT workstation IP address directly" ""
+                            $fromCommandLine = $false
                         }
                     }
-                    $siftPort = Read-Prompt "SIFT gateway port" "4508"
+                    if (-not $siftIp) {
+                        # Nothing typed for a name that didn't resolve: the loop asks again
+                    } elseif ($fromCommandLine) {
+                        $siftPort = "$GatewayPort"
+                        Write-Host ""
+                        Write-Host "  SIFT gateway: ${siftIp}:${siftPort} (from the command line)" -ForegroundColor White
+                    } else {
+                        $siftPort = Read-Prompt "SIFT gateway port" "$GatewayPort"
 
-                    Write-Host ""
-                    Write-Host "  SIFT gateway: ${siftIp}:${siftPort}" -ForegroundColor White
-                    $confirmed = Read-YesNo "Correct?" $true
-                    if (-not $confirmed) { $siftIp = "" }
+                        Write-Host ""
+                        Write-Host "  SIFT gateway: ${siftIp}:${siftPort}" -ForegroundColor White
+                        $confirmed = Read-YesNo "Correct?" $true
+                        if (-not $confirmed) { $siftIp = "" }
+                    }
                 }
             } while ($joinCodeValue -and -not $siftIp)
         }
@@ -1666,7 +2393,15 @@ $toolPathsYaml
 
             # Step 1: Ping (network layer)
             Write-Info "Testing network connectivity to $siftIp..."
-            $pingOk = Test-Connection -ComputerName $siftIp -Count 1 -Quiet -ErrorAction SilentlyContinue
+            # Just after a static-IP change the network can take a few seconds
+            # to settle: retry for about 30 s then
+            $pingTries = 1
+            if ($staticResult) { $pingTries = 6 }
+            $pingOk = $false
+            for ($try = 1; $try -le $pingTries -and -not $pingOk; $try++) {
+                if ($try -gt 1) { Start-Sleep -Seconds 5 }
+                $pingOk = Test-Connection -ComputerName $siftIp -Count 1 -Quiet -ErrorAction SilentlyContinue
+            }
             if ($pingOk) {
                 Write-Ok "Ping to $siftIp succeeded"
             } else {
@@ -1715,21 +2450,56 @@ $toolPathsYaml
 
             Write-Ok "TCP port $siftPort is open"
 
-            # Step 3: HTTP health check
-            foreach ($scheme in @("https", "http")) {
+            # Step 3: HTTP health check. With the pin join-code printed: HTTPS
+            # only, accepting only that certificate, never a fallback to http
+            $pinRefusal = ""
+            $pinnedError = ""
+            $tlsUntrusted = $false
+            if ($GatewayCertSha256) {
                 try {
-                    $response = Invoke-WebRequest -Uri "${scheme}://${siftIp}:${siftPort}/health" -TimeoutSec 5 -UseBasicParsing -ErrorAction Stop
-                    Write-Ok "Connected to SIFT gateway at ${scheme}://${siftIp}:${siftPort}"
+                    $answer = Invoke-VhirGateway -Uri "https://${siftIp}:${siftPort}/health" -Pin $GatewayCertSha256 -TimeoutSec 5
+                    if ($answer.StatusCode -lt 200 -or $answer.StatusCode -ge 300) { throw "the gateway answered HTTP $($answer.StatusCode)" }
+                    Write-Ok "Connected to SIFT gateway at https://${siftIp}:${siftPort} (its certificate matches the pin)"
                     $gatewayReachable = $true
-                    $gatewayScheme = $scheme
-                    break
-                } catch { }
+                    $gatewayScheme = "https"
+                } catch {
+                    if ($_.Exception -is [System.Security.Authentication.AuthenticationException]) {
+                        $pinRefusal = $_.Exception.Message
+                    } else {
+                        $pinnedError = "$($_.Exception.Message)"
+                    }
+                }
+            } else {
+                foreach ($scheme in @("https", "http")) {
+                    try {
+                        $response = Invoke-WebRequest -Uri "${scheme}://${siftIp}:${siftPort}/health" -TimeoutSec 5 -UseBasicParsing -ErrorAction Stop
+                        Write-Ok "Connected to SIFT gateway at ${scheme}://${siftIp}:${siftPort}"
+                        $gatewayReachable = $true
+                        $gatewayScheme = $scheme
+                        break
+                    } catch {
+                        if ($scheme -eq "https" -and (Test-TlsTrustFailure $_.Exception)) { $tlsUntrusted = $true }
+                    }
+                }
             }
 
+            if ($pinRefusal) {
+                # Nothing was sent, and asking again can't help
+                Write-Err $pinRefusal
+                break
+            }
             if (-not $gatewayReachable) {
                 Write-Warn "Port is open but HTTP health check failed"
-                Write-Host "  The port is accepting connections but not responding to HTTP." -ForegroundColor Yellow
-                Write-Host "  Check that the Valhuntir gateway (not another service) is on port $siftPort." -ForegroundColor White
+                if ($pinnedError) {
+                    Write-Host "  $pinnedError" -ForegroundColor Yellow
+                }
+                if ($tlsUntrusted) {
+                    Write-Host "  The gateway answers over HTTPS with a certificate this machine doesn't trust." -ForegroundColor Yellow
+                    Write-Host "  Re-run with the one-liner 'vhir setup join-code' printed on the SIFT: it carries the certificate's fingerprint (-GatewayCertSha256)." -ForegroundColor White
+                } else {
+                    Write-Host "  The port is accepting connections but not responding to HTTP." -ForegroundColor Yellow
+                    Write-Host "  Check that the Valhuntir gateway (not another service) is on port $siftPort." -ForegroundColor White
+                }
                 if (-not $NonInteractive) {
                     Write-Host ""
                     $retry = Read-Prompt "Press Enter to retry, or 'skip' to continue without gateway" ""
@@ -1746,6 +2516,28 @@ $toolPathsYaml
     New-Item -ItemType Directory -Path $tlsDir -Force | Out-Null
     $keyPath = Join-Path $tlsDir "key.pem"
     $certPath = Join-Path $tlsDir "cert.pem"
+
+    # A cert that doesn't name this address can't be verified by SIFT: keep
+    # it aside (never deleted) and make one that does
+    if ((Test-Path $certPath) -and $localIp) {
+        $sanText = ""
+        try {
+            $existingCert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 $certPath
+            $san = $existingCert.Extensions | Where-Object { $_.Oid.Value -eq "2.5.29.17" }
+            if ($san) { $sanText = $san.Format($false) }
+        } catch { }
+        if ($sanText -notmatch ("IP Address[=:]\s*" + [regex]::Escape($localIp) + "(\D|$)")) {
+            $oldTls = Join-Path $InstallDir ("tls-old-" + (Get-Date -Format "yyyyMMddTHHmmss"))
+            try {
+                New-Item -ItemType Directory -Path $oldTls -Force -ErrorAction Stop | Out-Null
+                Move-Item -Path $certPath -Destination $oldTls -ErrorAction Stop
+                if (Test-Path $keyPath) { Move-Item -Path $keyPath -Destination $oldTls -ErrorAction Stop }
+                Write-Warn "The TLS certificate doesn't name $localIp; kept it in $oldTls and making a new one"
+            } catch {
+                Write-Warn "The TLS certificate doesn't name $localIp, and it couldn't be moved aside: $_"
+            }
+        }
+    }
 
     if (-not (Test-Path $certPath)) {
         Write-Info "Generating TLS certificate..."
@@ -1821,30 +2613,44 @@ Path(r'$certPath').write_bytes(cert.public_bytes(Encoding.PEM))
 
             $joinBody = $joinBody | ConvertTo-Json
 
+            $statusCode = $null
             try {
-                $joinResponse = Invoke-WebRequest `
-                    -Uri "${gatewayScheme}://${siftIp}:${siftPort}/api/v1/setup/join" `
-                    -Method POST `
-                    -ContentType "application/json" `
-                    -Body $joinBody `
-                    -TimeoutSec 30 `
-                    -UseBasicParsing `
-                    -ErrorAction Stop
+                if ($GatewayCertSha256) {
+                    $joinResponse = Invoke-VhirGateway `
+                        -Uri "https://${siftIp}:${siftPort}/api/v1/setup/join" `
+                        -Method POST `
+                        -Body $joinBody `
+                        -Pin $GatewayCertSha256 `
+                        -TimeoutSec 30
+                    if ($joinResponse.StatusCode -lt 200 -or $joinResponse.StatusCode -ge 300) {
+                        $statusCode = $joinResponse.StatusCode
+                        throw "the gateway answered HTTP $statusCode"
+                    }
+                } else {
+                    $joinResponse = Invoke-WebRequest `
+                        -Uri "${gatewayScheme}://${siftIp}:${siftPort}/api/v1/setup/join" `
+                        -Method POST `
+                        -ContentType "application/json" `
+                        -Body $joinBody `
+                        -TimeoutSec 30 `
+                        -UseBasicParsing `
+                        -ErrorAction Stop
+                }
                 $joinData = $joinResponse.Content | ConvertFrom-Json
                 $joinSucceeded = $true
                 Write-Ok "Registered with SIFT gateway via join API"
                 if ($joinData.gateway_token) {
                     Write-Ok "Gateway token received: $(Mask-ApiKey $joinData.gateway_token)"
                 }
-                if ($joinData.restart_required) {
-                    Write-Info "Gateway restart required. Run 'vhir service restart' on SIFT."
-                }
             } catch {
-                $statusCode = $null
                 if ($_.Exception.Response) {
                     $statusCode = [int]$_.Exception.Response.StatusCode
                 }
-                if ($statusCode -eq 403) {
+                if ($GatewayCertSha256 -and $_.Exception -is [System.Security.Authentication.AuthenticationException]) {
+                    # Refused before anything was sent: the key wasn't stored
+                    $wintoolsApiKey = ""
+                    Write-Err $_.Exception.Message
+                } elseif ($statusCode -eq 403) {
                     # Server rejected the request -- key was NOT stored. Safe to clear.
                     $wintoolsApiKey = ""
                     Write-Warn "Join failed: invalid, expired, or already-used join code"
@@ -1890,17 +2696,14 @@ Path(r'$certPath').write_bytes(cert.public_bytes(Encoding.PEM))
             }
         }
 
-        # Find available drive letter (S: preferred, fall back to T:-Z:)
-        $driveLetter = $null
-        foreach ($letter in @("S","T","U","V","W","X","Y","Z")) {
-            if (-not (Test-Path "${letter}:\")) {
-                $driveLetter = $letter
-                break
-            }
-        }
+        # The drive letter (S: preferred, then T:-Z:), past Valhuntir's own
+        # earlier mapping remembered on it (an upgrade from the old share)
+        $pick = Select-ShareLetter -SmbHost $smbHost -PreviousShareRoot (Get-PreviousShareRoot $wintoolsConfigPath)
+        $driveLetter = $pick.Letter
         if (-not $driveLetter) {
-            Write-Warn "No available drive letter (S-Z). Map the share manually:"
+            Write-Warn "Drive mapping failed: $($pick.Why). Map the share manually:"
             Write-Host "  net use <LETTER>: $uncPath /user:$smbUser <password> /persistent:yes"
+            Write-Host "  <password> is smb_password in $wintoolsConfigPath."
         } else {
             try {
                 # net use is more reliable than New-PSDrive -Persist on PS 5.1
@@ -1908,9 +2711,11 @@ Path(r'$certPath').write_bytes(cert.public_bytes(Encoding.PEM))
                 if ($LASTEXITCODE -ne 0) { throw $netResult }
 
                 Write-Ok "Mapped ${driveLetter}: to $uncPath"
+                $smbMapped = $true
             } catch {
                 Write-Warn "Drive mapping failed: $_"
                 Write-Host "  Map manually: net use ${driveLetter}: $uncPath /user:$smbUser <password> /persistent:yes"
+                Write-Host "  <password> is smb_password in $wintoolsConfigPath."
             }
         }
     }
@@ -2073,11 +2878,7 @@ share_root: $($script:shareRootForConfig)
                 Write-Ok "Updated connection settings in config: $($updated -join ', ')"
 
                 # Restart running wintools process so new config takes effect
-                $wintoolsProcs = Get-Process python*, pythonw* -ErrorAction SilentlyContinue |
-                    Where-Object { $_.Path -and $_.Path -like "*wintools*" }
-                if ($wintoolsProcs) {
-                    $wintoolsProcs | Stop-Process -Force -ErrorAction SilentlyContinue
-                    Start-Sleep -Seconds 2
+                if (Stop-WintoolsProcesses) {
                     # Check if scheduled task exists to auto-restart
                     $hasTask = $false
                     foreach ($name in @("Valhuntir wintools-mcp", "ValiHuntIR wintools-mcp", "AIIR wintools-mcp")) {
@@ -2134,11 +2935,11 @@ $toolPathsYaml$tlsYaml$smbYaml
                 Write-Host "    scp $certPath sift:~/.vhir/tls/wintools-cert.pem" -ForegroundColor Gray
                 Write-Host ""
             }
-            Write-Host "  After pasting, restart the gateway:" -ForegroundColor White
-            Write-Host "    vhir service restart" -ForegroundColor Gray
+            Write-Host "  After pasting, load it on SIFT (no gateway restart needed):" -ForegroundColor White
+            Write-Host "    vhir service restart wintools-mcp" -ForegroundColor Gray
             Write-Host ""
             Write-Host "  Clients then access wintools via the gateway at:" -ForegroundColor White
-            Write-Host "    http://SIFT_IP:4508/mcp/wintools-mcp" -ForegroundColor Gray
+            Write-Host "    $(Get-GatewayWintoolsUrl $gatewayScheme $siftIp $siftPort)" -ForegroundColor Gray
             Write-Host ""
 
             # Save snippet to file for reference
@@ -2186,7 +2987,7 @@ Write-Header "Phase 6: Starting wintools-mcp"
 
 # Check if port is already in use
 try {
-    $existing = Get-NetTCPConnection -LocalPort $Port -ErrorAction SilentlyContinue
+    $existing = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
     if ($existing) {
         $existingPid = ($existing | Select-Object -First 1).OwningProcess
         $existingName = (Get-Process -Id $existingPid -ErrorAction SilentlyContinue).ProcessName
@@ -2214,13 +3015,22 @@ if (-not $skipServerStart) {
 
     try {
         $process = Start-Process -FilePath $venvPython -ArgumentList $startArgs -PassThru -WindowStyle Hidden
+        # A cold start can take longer than one probe: wait up to this long for its first answer
+        $healthWaitSeconds = 90
+        $healthStarted = Get-Date
 
         Start-Sleep -Seconds 3
 
         # Check if it's running
         if (-not $process.HasExited) {
             $healthUrl = "${wintoolsScheme}://localhost:${Port}/health"
-            if ($wintoolsScheme -eq "https") {
+            $healthArgs = @{ Uri = $healthUrl; TimeoutSec = 5; UseBasicParsing = $true; ErrorAction = 'Stop' }
+            # PowerShell 6+ has no ICertificatePolicy: it skips the check per request
+            $certPolicy = $wintoolsScheme -eq "https" -and $PSVersionTable.PSVersion.Major -lt 6
+            if ($wintoolsScheme -eq "https" -and -not $certPolicy) {
+                $healthArgs.SkipCertificateCheck = $true
+            }
+            if ($certPolicy) {
                 # PS 5.1: scriptblock-to-delegate for ServerCertificateValidationCallback
                 # is unreliable. Use ICertificatePolicy which PS 5.1 respects consistently.
                 if (-not ([System.Management.Automation.PSTypeName]'VhirTrustLocalCert').Type) {
@@ -2237,13 +3047,30 @@ public class VhirTrustLocalCert : ICertificatePolicy {
                 [System.Net.ServicePointManager]::CertificatePolicy = New-Object VhirTrustLocalCert
             }
             try {
-                $response = Invoke-WebRequest -Uri $healthUrl -TimeoutSec 5 -UseBasicParsing -ErrorAction Stop
-                Write-Ok "wintools-mcp running on port $Port ($wintoolsScheme)"
-                $serverHealthy = $true
-            } catch {
-                Write-Warn "wintools-mcp started but health check failed: $_"
+                while ($true) {
+                    try {
+                        $response = Invoke-WebRequest @healthArgs
+                        $healthError = $null
+                        break
+                    } catch {
+                        $healthError = $_
+                    }
+                    if ($process.HasExited) { break }
+                    $waited = [int]((Get-Date) - $healthStarted).TotalSeconds
+                    if ($waited -ge $healthWaitSeconds) { break }
+                    Write-Info "Waiting for wintools-mcp to answer ($waited s)"
+                    Start-Sleep -Seconds 2
+                }
+                if (-not $healthError) {
+                    Write-Ok "wintools-mcp running on port $Port ($wintoolsScheme)"
+                    $serverHealthy = $true
+                } elseif ($process.HasExited) {
+                    Write-Warn "wintools-mcp exited immediately - check configuration"
+                } else {
+                    Write-Warn "wintools-mcp started but health check failed: $healthError"
+                }
             } finally {
-                if ($wintoolsScheme -eq "https") {
+                if ($certPolicy) {
                     [System.Net.ServicePointManager]::CertificatePolicy = $previousPolicy
                 }
             }
@@ -2327,7 +3154,7 @@ $watchdogPath = Join-Path $InstallDir "watchdog-wintools.ps1"
 $watchdogScheme = "http"
 if (Test-Path $wintoolsConfigPath) {
     $cfg = Get-Content $wintoolsConfigPath -Raw -ErrorAction SilentlyContinue
-    if ($cfg -match 'tls_certfile:' -or $cfg -match 'ssl_certfile:') {
+    if ($cfg -match '(?m)^\s*(tls_|ssl_)?certfile:') {
         $watchdogScheme = "https"
     }
 }
@@ -2420,7 +3247,8 @@ if ($startChoice -eq "1" -and -not $skipServerStart) {
                 -DontStopIfGoingOnBatteries `
                 -StartWhenAvailable `
                 -RestartCount 3 `
-                -RestartInterval (New-TimeSpan -Minutes 1)
+                -RestartInterval (New-TimeSpan -Minutes 1) `
+                -ExecutionTimeLimit ([TimeSpan]::Zero)
 
             Register-ScheduledTask `
                 -TaskName $taskName `
@@ -2449,7 +3277,8 @@ if ($startChoice -eq "1" -and -not $skipServerStart) {
                 $watchdogSettings = New-ScheduledTaskSettingsSet `
                     -AllowStartIfOnBatteries `
                     -DontStopIfGoingOnBatteries `
-                    -StartWhenAvailable
+                    -StartWhenAvailable `
+                    -ExecutionTimeLimit ([TimeSpan]::Zero)
 
                 Register-ScheduledTask `
                     -TaskName $watchdogTaskName `
@@ -2507,6 +3336,64 @@ if ($startChoice -eq "1" -and -not $skipServerStart) {
 # =============================================================================
 
 Write-Header "Installation Complete"
+
+# What didn't happen: the summary and the exit code come from these
+$notFinished = @()
+if (-not $Standalone) {
+    if ($joinCodeValue -and -not $joinSucceeded) {
+        $notFinished += "the join with SIFT didn't happen"
+    }
+    if ($joinSucceeded -and -not $smbMapped) {
+        if ($joinData.smb_share) {
+            $notFinished += "the SMB share isn't mapped"
+        } else {
+            $notFinished += "SIFT offered no SMB share (run 'vhir setup join-code' on SIFT to set it up)"
+        }
+    }
+}
+if ($skipServerStart -or -not $serverHealthy) {
+    $notFinished += "wintools-mcp isn't running here"
+}
+if ($joinSucceeded) {
+    # The gateway loads wintools-mcp once it answers: ask its public /health
+    $gatewayView = $null
+    for ($try = 1; $try -le 12; $try++) {
+        try {
+            if ($GatewayCertSha256) {
+                $answer = Invoke-VhirGateway -Uri "https://${siftIp}:${siftPort}/health" -Pin $GatewayCertSha256 -TimeoutSec 5
+                $gatewayView = $answer.Content | ConvertFrom-Json
+            } else {
+                $gatewayView = Invoke-RestMethod -Uri "${gatewayScheme}://${siftIp}:${siftPort}/health" -TimeoutSec 5 -UseBasicParsing -ErrorAction Stop
+            }
+            if ($gatewayView -is [string]) { $gatewayView = $gatewayView | ConvertFrom-Json }
+            if ($gatewayView.backends.'wintools-mcp'.status -eq "ok") { break }
+        } catch { }
+        if ($try -lt 12) { Start-Sleep -Seconds 5 }
+    }
+    $wintoolsView = $null
+    if ($gatewayView) { $wintoolsView = $gatewayView.backends.'wintools-mcp' }
+    if ($wintoolsView -and $wintoolsView.status -eq "ok") {
+        Write-Ok "The SIFT gateway reaches wintools-mcp"
+    } else {
+        $why = "no answer from ${gatewayScheme}://${siftIp}:${siftPort}/health"
+        if ($wintoolsView -and $wintoolsView.error) { $why = "$($wintoolsView.error)" }
+        elseif ($gatewayView) { $why = "the gateway doesn't list wintools-mcp" }
+        $blockRules = @(Get-ProgramBlockRules @($venvPython, (Get-VenvBasePython $venvPython)))
+        if ($blockRules) {
+            # The gateway's own hint (join again) doesn't fit this cause
+            Write-Warn "Windows Firewall is blocking wintools-mcp: the Windows Security Alert was cancelled."
+            foreach ($rule in $blockRules) {
+                Write-Host "  Block rule '$($rule.DisplayName)' for $($rule.Program) (name $($rule.Name))"
+            }
+            $names = ($blockRules | ForEach-Object { Format-Quoted $_.Name } | Select-Object -Unique) -join ","
+            Write-Host "  As Administrator, run: Remove-NetFirewallRule -Name $names" -ForegroundColor Yellow
+            Write-Host "  The gateway reaches wintools within a minute after that; no new join code is needed."
+        } else {
+            Write-Warn "The SIFT gateway can't use wintools-mcp: $why"
+        }
+        $notFinished += "the SIFT gateway can't use wintools-mcp"
+    }
+}
 
 if ($skipServerStart) {
     Write-Warn "wintools-mcp installed but server not started (port conflict)"
@@ -2573,8 +3460,12 @@ if (-not $Standalone) {
         }
     }
     Write-Host ""
-    Write-Host "  Once configured, clients access wintools via the gateway at:" -ForegroundColor White
-    Write-Host "    http://SIFT_IP:4508/mcp/wintools-mcp" -ForegroundColor Gray
+    if ($joinSucceeded) {
+        Write-Host "  Clients access wintools via the gateway at:" -ForegroundColor White
+    } else {
+        Write-Host "  Once configured, clients access wintools via the gateway at:" -ForegroundColor White
+    }
+    Write-Host "    $(Get-GatewayWintoolsUrl $gatewayScheme $siftIp $siftPort)" -ForegroundColor Gray
     Write-Host ""
     Write-Host "  No direct connection to the Windows VM needed from client machines." -ForegroundColor White
     Write-Host ""
@@ -2642,8 +3533,12 @@ if ($Standalone) {
     }
     Write-Host "  2. Start investigating (from SIFT or any configured LLM client)" -ForegroundColor White
     Write-Host ""
-    Write-Host "  SMB share mapped and gateway registered. Case activation" -ForegroundColor Gray
-    Write-Host "  is handled automatically when you init/activate a case." -ForegroundColor Gray
+    if ($smbMapped) {
+        Write-Host "  SMB share mapped and gateway registered. Case activation" -ForegroundColor Gray
+        Write-Host "  is handled automatically when you init/activate a case." -ForegroundColor Gray
+    } else {
+        Write-Host "  Gateway registered, but the SMB share is NOT mapped (see the warning above)." -ForegroundColor Yellow
+    }
     Write-Host ""
     Write-Host "  If you need an LLM client on this Windows machine:" -ForegroundColor Gray
     Write-Host "     vhir setup client --sift=${siftIp}:${siftPort} --windows=${localIp}:${Port}" -ForegroundColor Gray
@@ -2668,3 +3563,7 @@ if ($Standalone -and $startChoice -eq "1" -and $serverHealthy -and -not $skipSer
     Write-Host ""
 }
 Write-Host ""
+if ($notFinished.Count -gt 0) {
+    Write-Warn ("Not finished: " + ($notFinished -join "; "))
+    exit 2
+}

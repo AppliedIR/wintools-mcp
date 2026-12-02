@@ -80,7 +80,16 @@ graph TB
     S -->|"clean"| E["EXECUTE<br/>subprocess.run(shell=False)"]
 ```
 
-All execution uses `subprocess.run(shell=False)`. Only tools defined in YAML catalog files can run. Dangerous binaries (cmd, powershell, wscript, etc.) are unconditionally blocked by a hardcoded denylist. Arguments are checked for shell metacharacters, dangerous flags (execution-related: `-e`, `--exec`, `--command`, `-enc`), and response-file syntax (`@filename`).
+All execution uses `subprocess.run(shell=False)`. Only tools defined in YAML catalog files can run. Dangerous binaries (cmd, powershell, wscript, etc.) are unconditionally blocked by a hardcoded denylist. Arguments are checked for shell metacharacters, dangerous flags (execution-related: `--exec`, `--command`, `-enc`), and response-file syntax (`@filename`).
+
+### What wintools won't run
+
+wintools runs tools on data already in the case. It doesn't collect: a command is refused, before any path in it is touched, when it
+
+- names another system: a `\\host\...` path (also `//host/...`, `\\?\UNC\host\...` and `\??\UNC\host\...`) whose host isn't the case share's host, or a device (`\\.\...`, a volume path);
+- puts a tool in its own live mode on the Windows host: sigcheck `-v`, `-o`, `-t`; autorunsc `-v`, or without `-z <systemroot> <userprofile>` inside the case; Hayabusa `--live-analysis`/`-l` and `update-rules`; EvtxECmd, SQLECmd and RECmd `--sync`; SBECmd `-l`; AppCompatCacheParser without `-f <SYSTEM hive>`; yara with a process id as its target; KAPE target mode (`--tsource`, `--target`, `--tdest`), `--sync`, `--rlc` and the upload switches (`--sc*`, `--s3*`, `--as*`, `--sftp*`).
+
+Not checked: a KAPE module that itself collects live data, a `_kape.cli` file of saved KAPE commands, and a file a tool reads (a rules file).
 
 ## Quick Start
 
@@ -97,9 +106,10 @@ Invoke-WebRequest https://github.com/AppliedIR/wintools-mcp/archive/refs/heads/m
 Expand-Archive wintools.zip -DestinationPath . -Force; cd wintools-mcp-main
 ```
 
-Then run the installer:
+Then run the installer. Windows 10/11 refuses to run scripts by default, so the first line allows them for this PowerShell window only:
 
 ```powershell
+Set-ExecutionPolicy -Scope Process Bypass -Force
 .\scripts\setup-windows.ps1
 ```
 
@@ -128,7 +138,7 @@ See [SETUP.md](SETUP.md) for detailed deployment options and SMB configuration.
 
 | Tool | Description |
 |------|-------------|
-| `list_kape_targets` | List available KAPE targets or modules in structured categories. KAPE is for parsing already-collected evidence, not live collection. |
+| `list_kape_targets` | List the installed KAPE modules in structured categories. wintools runs KAPE modules over files already in the case, not targets (collection). |
 
 ### Batch Execution (1 tool)
 
@@ -146,17 +156,16 @@ All per-tool wrappers (Zimmerman suite, Hayabusa, mactime) are consolidated into
 
 ## Tool Catalog
 
-Tools are defined in YAML catalog files under `data/catalog/`. The catalog currently contains **31 tool entries** across 7 files:
+Tools are defined in YAML catalog files under `data/catalog/`. The catalog currently contains **25 tool entries** across 6 files:
 
 | File | Count | Tools |
 |------|-------|-------|
 | `zimmerman.yaml` | 14 | AmcacheParser, AppCompatCacheParser, EvtxECmd, JLECmd, LECmd, MFTECmd, PECmd, RBCmd, RECmd, SBECmd, SQLECmd, SrumECmd, WxTCmd, bstrings |
-| `sysinternals.yaml` | 5 | autorunsc, sigcheck, strings, handle, procdump |
-| `memory.yaml` | 4 | winpmem, dumpit, moneta, hollows_hunter |
+| `sysinternals.yaml` | 3 | autorunsc, sigcheck, strings |
+| `memory.yaml` | 1 | winpmem |
 | `timeline.yaml` | 3 | Hayabusa, chainsaw, mactime |
 | `analysis.yaml` | 3 | capa, yara, densityscout |
 | `collection.yaml` | 1 | KAPE |
-| `scripts.yaml` | 1 | Get-InjectedThreadEx |
 
 Each entry defines the binary name, input style, output format, timeout, FK knowledge name, install methods, and search paths:
 
@@ -180,6 +189,8 @@ tools:
       - "C:\\Tools\\ZimmermanTools"
 ```
 
+`local_work_folder: true` (WxTCmd only) runs the tool, in a case, in a new private folder in the server account's temp folder, removed afterwards, on copies of its input file and of the `-wal`, `-shm` and `-journal` beside it, made in an `input` folder there. The tool loads a DLL it writes where it runs, which the case share doesn't allow; SQLite can't open the share's path; and it rewrites the files it opens, so it never opens the case's. Its output still goes to the case. It must be given full paths, its input flag once, with a file, and no other path but an output flag's value. The input's record lists the companions it copied, and the reply's `copy_note` names the copies.
+
 ## Response Envelope
 
 Every tool response is wrapped in a structured envelope with forensic-knowledge enrichment:
@@ -191,7 +202,7 @@ Every tool response is wrapped in a structured envelope with forensic-knowledge 
   "data": {"output": {"rows": ["..."], "total_rows": 42}},
   "data_provenance": "tool_output_may_contain_untrusted_evidence",
   "output_format": "parsed_csv",
-  "audit_id": "wintools-steve-20260220-001",
+  "audit_id": "wintools-steve-20260220-01khxqe4jr7wn9rmegfd2ed8e8",
   "examiner": "steve",
   "caveats": [
     "Amcache entries indicate installation, not necessarily execution",
@@ -209,12 +220,14 @@ Every tool response is wrapped in a structured envelope with forensic-knowledge 
 
 | Field | Source | Description |
 |-------|--------|-------------|
-| `audit_id` | Audit | Unique identifier (`wintools-{examiner}-{YYYYMMDD}-{NNN}`) |
+| `audit_id` | Audit | Unique identifier (`wintools-{examiner}-{YYYYMMDD}-{ULID}`) |
 | `caveats` | forensic-knowledge | Artifact-specific limitations and interpretation warnings |
 | `advisories` | forensic-knowledge | Usage guidance and common misinterpretation corrections |
 | `corroboration` | forensic-knowledge | Suggested cross-reference artifacts and tools |
 | `field_notes` | forensic-knowledge | Timestamp field meanings from artifact definitions |
 | `discipline_reminder` | Built-in | Rotating forensic methodology reminder (14 total, cycled per call) |
+
+In a case, a run of a tool whose catalog entry has an output flag that writes no file has `success: false`, and `error` says so with what the tool printed.
 
 ## Configuration
 
@@ -286,6 +299,8 @@ wintools-mcp accesses the case directory on the SIFT workstation via an authenti
 - **Write access** to the extractions directory (parsed output: CSVs, timelines, JSON)
 - **Write access** to the audit directory (per-tool execution logs)
 
+Before any write through the share (tool output, and the audit log unless an audit directory is set by hand), wintools-mcp checks the case marker SIFT writes at the case's root (`.vhir-share-case`) against its active case. A share still pointed at another case, or at no case, gets nothing written to it ("the evidence share isn't the active case (re-join or re-activate)").
+
 Set `VHIR_SHARE_ROOT` to the SMB mount point on Windows:
 
 ```powershell
@@ -298,7 +313,7 @@ The share must use authenticated connections. Restrict access to the Valhuntir c
 
 ### Audit Trail
 
-Every tool execution is logged to the audit directory. Resolution order: explicit `audit_dir` constructor parameter > `VHIR_AUDIT_DIR` env var > `VHIR_CASE_DIR/audit/`. Evidence IDs follow the format `wintools-{examiner}-{YYYYMMDD}-{NNN}` and resume sequence numbering across process restarts.
+Every tool execution is logged to the audit directory. Resolution order: explicit `audit_dir` constructor parameter > `VHIR_AUDIT_DIR` env var > `VHIR_CASE_DIR/audit/`. Evidence IDs follow the format `wintools-{examiner}-{YYYYMMDD}-{ULID}`, unique across process restarts and writers.
 
 ## Security Considerations
 
@@ -330,7 +345,7 @@ MITRE ATT&CK is a registered trademark of The MITRE Corporation. SIFT Workstatio
 
 ## Acknowledgments
 
-Architecture and direction by Steve Anson. Implementation by Claude Code (Anthropic). Design inspiration drawn from Lenny Zeltser's [REMnux MCP](https://github.com/REMnux/remnux-mcp-server).
+Architecture and direction by Steve Anson. Implementation by Claude Code (Anthropic). Code review by Codex (OpenAI). Design inspiration drawn from Lenny Zeltser's [REMnux MCP](https://github.com/REMnux/remnux-mcp-server).
 
 ## Clear Disclosure
 

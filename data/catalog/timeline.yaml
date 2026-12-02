@@ -2,14 +2,46 @@ category: timeline
 tools:
   - name: hayabusa
     binary: hayabusa.exe
-    description: "Sigma-based Windows event log analysis and threat hunting"
+    description: "Sigma-based Windows event log analysis; its commands differ by version (3.x csv-timeline, 4.x dfir-timeline): see get_windows_tool_help"
+    # Each recipe's flags are in that version's own help (tests/fixtures/tool_help)
+    recipes:
+      - task: "Timeline of a folder of .evtx files as CSV, without questions"
+        versions: ">=3.9,<4"
+        argv: ["csv-timeline", "-d", "<evtx folder>", "-o", "<file.csv>", "-w"]
+        notes: "3.x: -t is --threads, not an output type"
+      - task: "Timeline of one .evtx file as CSV, without questions"
+        versions: ">=3.9,<4"
+        argv: ["csv-timeline", "-f", "<file.evtx>", "-o", "<file.csv>", "-w"]
+      - task: "The same, with times in UTC"
+        versions: ">=3.9,<4"
+        argv: ["csv-timeline", "-d", "<evtx folder>", "-o", "<file.csv>", "-w", "-U"]
+      - task: "Timeline of a folder of .evtx files as CSV, without questions"
+        versions: ">=4.1,<5"
+        argv: ["dfir-timeline", "-d", "<evtx folder>", "-o", "<file.csv>", "-w"]
+        notes: "4.x: -t is the output type (csv, json, jsonl)"
+      - task: "Timeline of one .evtx file as CSV, without questions"
+        versions: ">=4.1,<5"
+        argv: ["dfir-timeline", "-f", "<file.evtx>", "-o", "<file.csv>", "-w"]
+      - task: "The same, with times in UTC"
+        versions: ">=4.1,<5"
+        argv: ["dfir-timeline", "-d", "<evtx folder>", "-o", "<file.csv>", "-w", "-U"]
+      - task: "Timeline of a folder of .evtx files as JSON lines"
+        versions: ">=4.1,<5"
+        argv: ["dfir-timeline", "-d", "<evtx folder>", "-o", "<file.jsonl>", "-t", "jsonl", "-w"]
     input_style: flag
     input_flag: "-d"
-    output_flag: "--json-output"
-    output_format: json
+    output_format: csv
     timeout_seconds: 1800
     fk_tool_name: Hayabusa
-    version_flag: "--version"
+    settings_paths: ["rules", "config"]
+    # Hayabusa's own version, should its file carry no VERSIONINFO: `help`
+    # prints "Hayabusa vX" first on 3.x and 4.x (its --version fails on 3.9.0)
+    # its main help lists the subcommands on every version (4.x has
+    # dfir-timeline, 3.x csv-timeline); the recipes name the timeline command
+    help_argv: [["help"]]
+    version_probe:
+      argv: ["help"]
+      pattern: "Hayabusa v?([0-9][^\\s]*)"
     install_methods:
       - method: github
         url: "https://github.com/Yamato-Security/hayabusa/releases"
@@ -19,24 +51,11 @@ tools:
 
   - name: chainsaw
     binary: chainsaw.exe
-    description: "Rapidly search and hunt through Windows forensic artifacts using Sigma rules"
+    description: "Hunt and search Windows artifacts with Sigma and Chainsaw rules; needs a command: hunt <evtx path> -s <sigma> --mapping <map> | search <term> <evtx path>"
     input_style: positional
     output_format: text
     timeout_seconds: 1800
     fk_tool_name: chainsaw
-    common_flags:
-      - flag: "--rules"
-        description: "Path to Sigma rules directory"
-      - flag: "--mapping"
-        description: "Path to field mapping file"
-      - flag: "--csv"
-        description: "Output as CSV"
-      - flag: "--json"
-        description: "Output as JSON"
-      - flag: "--full"
-        description: "Show full event content in results"
-      - flag: "--lateral-all"
-        description: "Detect lateral movement (all techniques)"
     install_methods:
       - method: github
         url: "https://github.com/WithSecureLabs/chainsaw/releases"
