@@ -71,12 +71,14 @@ def test_any_other_share_is_refused(share, text):
 @pytest.mark.parametrize("text", [None, ""], ids=["no marker", "empty marker"])
 def test_a_share_without_a_marker_says_how_sift_marks_it(share, text):
     """wintools updated before SIFT re-joined: SIFT re-joins, or activates the
-    case again, and the write is retried."""
+    case again, and the write is retried. Said in words, with the setup docs
+    that name the commands; no command is named."""
     share.mark(text)
     why = share_guard.refusal()
     assert share_guard.is_refusal(why) and "has no case marker" in why
-    assert "on SIFT, re-join ('vhir setup join-code', then setup-windows.ps1" in why
-    assert "'vhir case activate C-1'), then retry" in why
+    assert "on SIFT, the examiner gives this workstation a new join code" in why
+    assert "or activates the case again (wintools-mcp SETUP.md, Troubleshooting" in why
+    assert "vhir " not in why and "setup-windows" not in why
 
 
 def test_a_marker_naming_another_case_keeps_its_reason(share):
