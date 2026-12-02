@@ -45,13 +45,13 @@ def check(share_root: str, active_case: str) -> str:
         return ""
     if named:
         return f"{REFUSED}: the active case is {active_case or 'none'}, it holds case {named!r}"
-    # an updated wintools before SIFT has re-joined: SIFT marks the case
-    case = active_case or "<case>"
+    # an updated wintools before SIFT has re-joined: SIFT marks the case. Said
+    # in words: SETUP.md's Troubleshooting row names the commands
     return (
         f"{REFUSED}: the active case is {active_case or 'none'}, and the evidence share "
-        "has no case marker: on SIFT, re-join ('vhir setup join-code', then "
-        "setup-windows.ps1 with the new code) or activate the case again "
-        f"('vhir case activate {case}'), then retry"
+        "has no case marker: on SIFT, the examiner gives this workstation a new join "
+        "code or activates the case again (wintools-mcp SETUP.md, Troubleshooting, "
+        "says how), then retry"
     )
 
 
