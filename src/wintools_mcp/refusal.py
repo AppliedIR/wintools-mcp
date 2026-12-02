@@ -42,8 +42,12 @@ class Refusal(Exception):
 
 def unexpected(server: str, tool: str, exc: BaseException) -> Refusal:
     """The failure for an exception a server has no next step for. Names its
-    type only: its text can carry a path, an address or a traceback."""
+    type only: its text can carry a path, an address or a traceback. A work
+    folder the failure left (``exc.work_left``, wintools only) is named, as
+    every failure that leaves one names it: the examiner removes it."""
     what = f"{server} failed unexpectedly on {tool} ({type(exc).__name__})"
+    if left := getattr(exc, "work_left", ""):
+        what = f"{what}. {left}"
     return Refusal(what, f"tell the examiner: {what}; the server log has the detail")
 
 

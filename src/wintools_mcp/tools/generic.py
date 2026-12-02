@@ -515,7 +515,9 @@ def run_command(
                 if isinstance(e, (WintoolsError, ValueError))
                 else RuntimeError
             )
-            raise kind(f"{e} {left}") from e
+            failure = kind(f"{e} {left}")
+            failure.work_left = left  # an unexpected failure's reply names it too
+            raise failure from e
         raise
     if work and (left := _remove(work)):
         exec_result["work_left"] = left
