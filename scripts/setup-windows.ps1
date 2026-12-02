@@ -24,6 +24,7 @@
       case directory. Requires network access to the SIFT workstation.
 
     Standalone Mode (-Standalone):
+      Deprecated; removed in 0.7.0. Join wintools-mcp to SIFT instead.
       Runs independently without a SIFT workstation. Case directory
       and audit trail are stored locally. Useful for single-machine
       forensic analysis or when SIFT integration is not available.

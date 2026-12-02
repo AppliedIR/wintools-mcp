@@ -69,7 +69,7 @@ Update SIFT first, and re-join it before updating wintools on Windows: on SIFT r
 # Non-interactive Valhuntir install
 Set-ExecutionPolicy -Scope Process Bypass -Force; .\setup-windows.ps1 -NonInteractive -AcknowledgeSecurityHole
 
-# Non-interactive standalone
+# Non-interactive standalone (deprecated; removed in 0.7.0)
 Set-ExecutionPolicy -Scope Process Bypass -Force; .\setup-windows.ps1 -Standalone -NonInteractive -AcknowledgeSecurityHole
 
 # Custom directory, examiner, and port
