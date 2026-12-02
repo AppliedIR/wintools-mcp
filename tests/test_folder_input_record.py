@@ -172,7 +172,7 @@ def test_r3_a_member_that_fails_to_lstat_keeps_the_old_record(tmp_path, monkeypa
 
 # R3 RED (after CR): through the server, the folder's record keeps its share
 # and SIFT paths with `folder: true`, not {path, error}
-def test_r3_a_member_that_fails_to_lstat_keeps_the_folder_record(case, tools, monkeypatch):  # noqa: F811
+def test_r3_a_member_that_fails_to_lstat_keeps_its_paths(case, tools, monkeypatch):  # noqa: F811
     folder, _pairs = _prefetch(case)
     _lstat_fails_for(monkeypatch, folder / "B.pf")
     rec = _hayabusa(case, tools, folder)
