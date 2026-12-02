@@ -395,8 +395,8 @@ def _save_output(
                     save_dir,
                 )
                 response["save_error"] = (
-                    "Output lost: SMB session failed. "
-                    "Check health endpoint for smb_session status."
+                    "Output lost: SMB session failed. Tell the examiner: "
+                    "wintools' SMB session to the case share failed"
                 )
                 return
         else:

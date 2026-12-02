@@ -16,6 +16,7 @@ import io
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
 from test_names_and_binaries import _csv
 from test_run_records import (  # noqa: F401  (fixtures)
     _entries,
@@ -26,6 +27,7 @@ from test_run_records import (  # noqa: F401  (fixtures)
 
 from wintools_mcp import server as srv
 from wintools_mcp.config import get_config
+from wintools_mcp.refusal import Refusal
 
 NO_MATCH = b"\r\nNo matching files were found.\r\n"
 REL = "evidence/kansa-by-host/rd01/rd01-Autorunsc.csv"
@@ -58,6 +60,13 @@ def _run(tools, tool, command, stderr=b"", calls=None, write=None, **args):  # n
         return run(purpose="row", command=command, **args)
 
 
+def _refused(tools, tool, command, calls) -> dict:  # noqa: F811
+    """The refusal the call raises, as the reply the caller gets."""
+    with pytest.raises(Refusal) as refused:
+        _run(tools, tool, command, calls=calls)
+    return refused.value.payload()
+
+
 def _kansa(share: Path) -> Path:
     csv = share / REL
     csv.parent.mkdir(parents=True)
@@ -68,15 +77,15 @@ def _kansa(share: Path) -> Path:
 def test_a_path_relative_to_the_case_is_refused_naming_the_full_path(case, tools):  # noqa: F811
     csv = _kansa(case)
     calls: list = []
-    resp = _run(tools, "sigcheck", ["sigcheck", "-h", REL], calls=calls)
-    assert resp["success"] is False and calls == []  # nothing ran
+    resp = _refused(tools, "sigcheck", ["sigcheck", "-h", REL], calls)
+    assert calls == []  # nothing ran
     (entry,) = _entries(case)
     assert resp["error"] == (
         f"{REL} is read from this run's own folder "
         f"(extractions/{entry['audit_id']}), and it isn't there. "
         f"The case has it at {csv}"
     )
-    assert resp["suggestions"] == [f"Give the full path: {csv}"]
+    assert resp["next_step"] == f"give the full path in command: {csv}"
     assert entry["result_summary"]["error"] == resp["error"]
     assert entry["params"]["command"] == ["sigcheck", "-h", REL]
 
@@ -86,8 +95,8 @@ def test_a_catalog_input_flag_relative_to_the_case_gets_the_same_answer(case, to
     ev = _evtx(case)
     calls: list = []
     rel = "evidence/Security.evtx"
-    resp = _run(tools, "evtxecmd", ["EvtxECmd", "-f", rel], calls=calls)
-    assert resp["success"] is False and calls == []
+    resp = _refused(tools, "evtxecmd", ["EvtxECmd", "-f", rel], calls)
+    assert calls == []
     assert resp["error"].endswith(f"The case has it at {ev}")
     assert "Evidence path not accessible" not in resp["error"]
 

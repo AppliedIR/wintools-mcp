@@ -128,8 +128,11 @@ def test_a_run_under_the_cap_isnt_capped(case, ran):
 
 @pytest.mark.parametrize("max_files", [0, -1])
 def test_a_cap_below_one_is_refused_and_nothing_runs(case, ran, max_files):
-    resp = _scan(_dlls(case, 50, 0), max_files=max_files)
-    assert "max_files must be at least 1" in resp["error"] and ran == []
+    from wintools_mcp.refusal import Refusal
+
+    with pytest.raises(Refusal, match="max_files must be at least 1") as refused:
+        _scan(_dlls(case, 50, 0), max_files=max_files)
+    assert "max_files of 1 or more" in refused.value.next_step and ran == []
     assert not (case / "extractions").exists() and _entries(case) == []
 
 

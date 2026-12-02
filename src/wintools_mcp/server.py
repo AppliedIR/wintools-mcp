@@ -11,13 +11,24 @@ import time
 from pathlib import Path
 
 import anyio
-from mcp.server.fastmcp import FastMCP
 
 from wintools_mcp import jobs, versions
 from wintools_mcp.audit import AuditWriter
 from wintools_mcp.catalog import get_tool_def
 from wintools_mcp.config import WintoolsConfig, get_config
-from wintools_mcp.exceptions import ExecutionTimeoutError, WintoolsError
+from wintools_mcp.exceptions import (
+    DenylistError,
+    ExecutionTimeoutError,
+    ToolNotInCatalogError,
+    WintoolsError,
+)
+from wintools_mcp.refusal import (
+    NO_ACTIVE_CASE,
+    Refusal,
+    RefusingFastMCP,
+    audited,
+    unexpected,
+)
 from wintools_mcp.response import build_response
 
 logger = logging.getLogger(__name__)
@@ -223,12 +234,12 @@ def offload(fn, limiter: list):
     return run
 
 
-def create_server(config: WintoolsConfig | None = None) -> FastMCP:
+def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
     """Create and configure the wintools MCP server with all tools."""
     if config is None:
         config = get_config()
 
-    server = FastMCP("wintools-mcp", instructions=_INSTRUCTIONS)
+    server = RefusingFastMCP("wintools-mcp", instructions=_INSTRUCTIONS)
     one_at_a_time: list = []  # the server's limiter: tools run one at a time
     server.one_at_a_time = one_at_a_time  # an SMB update waits on it too
 
@@ -237,37 +248,51 @@ def create_server(config: WintoolsConfig | None = None) -> FastMCP:
 
     audit = AuditWriter(mcp_name="wintools-mcp", audit_dir=config.audit_dir or None)
 
-    def job_tool(fn):
+    def job_tool(check):
         """A tool whose runs can be long: in an active case it runs as a job
         (jobs.py), answered within jobs.WAIT_SECONDS and polled after with
-        get_windows_run. Without a case it runs as any tool does."""
-        as_any_tool = offload(fn, one_at_a_time)
+        get_windows_run. Without a case it runs as any tool does. ``check``
+        takes the tool's arguments and raises a Refusal when the call can't
+        go ahead: in a case before the job starts, with the run id as its
+        audit id, so a refusal is the call's reply; the body checks again."""
 
-        @functools.wraps(fn)
-        async def run(*args, **kwargs):
-            from wintools_mcp.config import snapshot
-            from wintools_mcp.output import to_share_relative
+        def register(fn):
+            as_any_tool = offload(fn, one_at_a_time)
 
-            cfg = get_config()
-            if not cfg.case_dir:
-                return await as_any_tool(*args, **kwargs)
-            # on the loop, as the call comes in: the run's case, where its op
-            # folder and state file are
-            pin = snapshot()
-            run_id = audit._next_audit_id()
-            op_folder = to_share_relative(
-                str(Path(cfg.case_dir) / "extractions" / run_id), cfg.share_root
-            )
+            @functools.wraps(fn)
+            async def run(*args, **kwargs):
+                from wintools_mcp.config import snapshot
+                from wintools_mcp.output import to_share_relative
 
-            async def work(began):
-                return await anyio.to_thread.run_sync(
-                    functools.partial(_job_run, fn, args, kwargs, pin, run_id, began),
-                    limiter=run_limiter(one_at_a_time),
+                cfg = get_config()
+                if not cfg.case_dir:
+                    return await as_any_tool(*args, **kwargs)
+                # on the loop, as the call comes in: the run's case, where its
+                # op folder and state file are
+                pin = snapshot()
+                run_id = audit._next_audit_id()
+                op_folder = to_share_relative(
+                    str(Path(cfg.case_dir) / "extractions" / run_id), cfg.share_root
+                )
+                await anyio.to_thread.run_sync(  # nothing is made or run
+                    functools.partial(
+                        _job_run, check, args, kwargs, pin, run_id, lambda: None
+                    )
                 )
 
-            return await jobs.start(fn.__name__, run_id, op_folder, work)
+                async def work(began):
+                    return await anyio.to_thread.run_sync(
+                        functools.partial(
+                            _job_run, fn, args, kwargs, pin, run_id, began
+                        ),
+                        limiter=run_limiter(one_at_a_time),
+                    )
 
-        return server.tool()(run)
+                return await jobs.start(fn.__name__, run_id, op_folder, work)
+
+            return server.tool()(run)
+
+        return register
 
     @server.tool()
     async def get_windows_run(run_id: str, wait: int = 30) -> dict:
@@ -292,44 +317,35 @@ def create_server(config: WintoolsConfig | None = None) -> FastMCP:
     @tool
     def list_windows_tools(category: str = "") -> dict:
         """List forensic tools available on this Windows system."""
-        try:
-            from wintools_mcp.tools.discovery import list_available_tools as _list
+        from wintools_mcp.tools.discovery import list_available_tools as _list
 
-            tools = _list(category=category or None)
-            audit.log(
-                tool="list_windows_tools",
-                params={"category": category},
-                result_summary=f"{len(tools)} tools",
-            )
-            return {"tools": tools, "count": len(tools)}
-        except Exception as e:
-            return {"error": f"Discovery failed: {e}"}
+        tools = _list(category=category or None)
+        audit.log(
+            tool="list_windows_tools",
+            params={"category": category},
+            result_summary=f"{len(tools)} tools",
+        )
+        return {"tools": tools, "count": len(tools)}
 
     @tool
     def list_missing_windows_tools() -> dict:
         """List Windows tools that are not installed, with installation guidance."""
-        try:
-            from wintools_mcp.tools.discovery import list_missing_tools as _list
+        from wintools_mcp.tools.discovery import list_missing_tools as _list
 
-            missing = _list()
-            audit.log(
-                tool="list_missing_windows_tools",
-                params={},
-                result_summary=f"{len(missing)} missing",
-            )
-            return {"tools": missing, "count": len(missing)}
-        except Exception as e:
-            return {"error": f"Discovery failed: {e}"}
+        missing = _list()
+        audit.log(
+            tool="list_missing_windows_tools",
+            params={},
+            result_summary=f"{len(missing)} missing",
+        )
+        return {"tools": missing, "count": len(missing)}
 
     @tool
     def check_windows_tools(tool_names: list[str] | None = None) -> dict:
         """Check which Windows tools are installed and available."""
-        try:
-            from wintools_mcp.tools.discovery import check_tools as _check
+        from wintools_mcp.tools.discovery import check_tools as _check
 
-            return _check(tool_names=tool_names)
-        except Exception as e:
-            return {"error": f"Tool check failed: {e}"}
+        return _check(tool_names=tool_names)
 
     @tool
     def get_windows_tool_help(tool_name: str) -> dict:
@@ -374,10 +390,7 @@ def create_server(config: WintoolsConfig | None = None) -> FastMCP:
             result["evidence_dir"] = f"{config.case_dir}\\evidence"
             result["extractions_dir"] = f"{config.case_dir}\\extractions"
         else:
-            result["note"] = (
-                "No active case. Activate a case via the gateway "
-                "or set VHIR_CASE_DIR environment variable."
-            )
+            result["note"] = NO_ACTIVE_CASE
         return result
 
     # --- KAPE Discovery ---
@@ -395,10 +408,11 @@ def create_server(config: WintoolsConfig | None = None) -> FastMCP:
         import subprocess
 
         if list_type != "modules":
-            return {
-                "error": "Only KAPE modules are listed: wintools runs modules over "
-                "files already in the case, and doesn't run targets (collection)"
-            }
+            raise Refusal(
+                "Only KAPE modules are listed: wintools runs modules over "
+                "files already in the case, and doesn't run targets (collection)",
+                'send list_type "modules"',
+            )
 
         kape_path = shutil.which("kape") or shutil.which("kape.exe")
         if not kape_path:
@@ -406,17 +420,10 @@ def create_server(config: WintoolsConfig | None = None) -> FastMCP:
                 "error": "KAPE not installed. Download from https://www.kroll.com/kape"
             }
 
-        flag = "--mlist"
-        try:
-            result = subprocess.run(
-                [kape_path, flag],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            lines = result.stdout.strip().splitlines()
-        except Exception as e:
-            return {"error": f"KAPE {flag} failed: {e}"}
+        result = subprocess.run(
+            [kape_path, "--mlist"], capture_output=True, text=True, timeout=30
+        )
+        lines = result.stdout.strip().splitlines()
 
         # Parse into categories with counts
         categories: dict[str, list[str]] = {}
@@ -443,7 +450,49 @@ def create_server(config: WintoolsConfig | None = None) -> FastMCP:
         }
 
     # --- Batch Execution ---
-    @job_tool
+    def scan_checks(
+        tool: str,
+        directory: str,
+        filter_pattern: str = "",
+        max_files: int = 500,
+        timeout: int = 3600,
+    ) -> None:
+        """batch_scan's checks, before anything runs: a Refusal when the
+        call can't go ahead."""
+        import os
+
+        from wintools_mcp.scope import refusal
+        from wintools_mcp.security import validate_input_path
+
+        # Another system's folder is never touched, and the tool is checked
+        # as each file's run will be
+        cfg = get_config()
+        why = refusal([tool, directory], cfg.case_dir, cfg.share_root)
+        if why:
+            raise Refusal(why, "change tool or directory as the error says")
+        # Validate directory against blocked paths
+        try:
+            validate_input_path(directory)
+        except ValueError as e:
+            raise Refusal(str(e), "change directory") from None
+        if max_files < 1:
+            raise Refusal(
+                f"max_files must be at least 1 (got {max_files})",
+                "send max_files of 1 or more",
+            )
+        try:
+            os.scandir(directory).close()
+        except OSError as e:
+            raise scan_refusal(e) from None
+
+    def scan_refusal(e: OSError) -> Refusal:
+        return Refusal(
+            f"Cannot scan directory: {e}",
+            "change directory to a folder wintools can read (get_share_info "
+            "gives the case's folders)",
+        )
+
+    @job_tool(scan_checks)
     def batch_scan(
         tool: str,
         directory: str,
@@ -467,26 +516,13 @@ def create_server(config: WintoolsConfig | None = None) -> FastMCP:
 
         from wintools_mcp import operation
         from wintools_mcp.output import to_share_relative
-        from wintools_mcp.scope import refusal
         from wintools_mcp.security import validate_input_path
         from wintools_mcp.share_guard import ShareRefused, before_write
         from wintools_mcp.tools.generic import _make_dir, _new_folder
         from wintools_mcp.tools.generic import run_command as _run
 
-        # Another system's folder is never touched, and the tool is checked
-        # as each file's run will be
+        scan_checks(tool, directory, filter_pattern, max_files, timeout)
         cfg = get_config()
-        why = refusal([tool, directory], cfg.case_dir, cfg.share_root)
-        if why:
-            return {"error": why}
-
-        # Validate directory against blocked paths
-        try:
-            validate_input_path(directory)
-        except ValueError as e:
-            return {"error": str(e)}
-        if max_files < 1:
-            return {"error": f"max_files must be at least 1 (got {max_files})"}
 
         # Safety caps
         tool_lower = tool.lower()
@@ -515,16 +551,15 @@ def create_server(config: WintoolsConfig | None = None) -> FastMCP:
                 if len(all_files) < max_files:
                     all_files.append(entry.path)
         except OSError as e:
-            return {"error": f"Cannot scan directory: {e}"}
+            raise scan_refusal(e) from None
 
         plural = "s" if subfolders != 1 else ""
         left = f"{subfolders} subfolder{plural} not scanned" if subfolders else ""
-        if not all_files:  # still names what it couldn't read, and what it left
-            empty = {"error": f"No files matching '{filter_pattern}' in {directory}"}
+        if not all_files:  # an empty result: what it couldn't read, and left
+            note = f"No files matching '{filter_pattern}' in {directory}"
+            empty: dict = {"results": [], "note": f"{note}, {left}" if left else note}
             if unread:
                 empty["errors"] = unread
-            if left:
-                empty["note"] = left
             return _utf8(empty)
         # a catalog name runs its binary, as run_windows_command does
         td = get_tool_def(tool)
@@ -707,8 +742,7 @@ def create_server(config: WintoolsConfig | None = None) -> FastMCP:
         return _utf8(response)
 
     # --- Generic Execution ---
-    @job_tool
-    def run_windows_command(
+    def run_checks(
         command: list[str],
         purpose: str,
         timeout: int = 0,
@@ -716,25 +750,22 @@ def create_server(config: WintoolsConfig | None = None) -> FastMCP:
         input_files: list[str] | None = None,
         produced_by: list[str] | None = None,
     ) -> dict:
-        """Execute a catalog-approved forensic tool. Rejects unknown and denylisted binaries.
+        """run_windows_command's checks, before anything is made or run: a
+        Refusal, recorded under the run's audit id, when the call can't go
+        ahead; else what the run needs."""
+        from pathlib import Path
 
-        Args:
-            command: Command as list of strings. Name a case file by its
-                full path (get_share_info's case_dir): a relative path is
-                read from the run's own new folder in extractions.
-            purpose: Why this command is being run (audit trail).
-            timeout: Override timeout in seconds (0 = default).
-            save_output: Save stdout/stderr to files with SHA-256 hashes.
-            input_files: Files this command reads. Server auto-detects
-                as backup for cataloged tools.
-            produced_by: Audit ids of the steps that produced the files in
-                input_files (at most 256, each at most 256 characters).
-                Recorded on each input that is one of those files.
-        """
-        _validate_str_length(purpose, "purpose", _MAX_TEXT)
-        if command:
-            for i, arg in enumerate(command):
+        from wintools_mcp.output import to_share_relative
+        from wintools_mcp.scope import refusal
+        from wintools_mcp.tools.generic import OUTPUT_FLAGS, check_command, free_folder
+
+        try:
+            _validate_str_length(purpose, "purpose", _MAX_TEXT)
+            for i, arg in enumerate(command or []):
                 _validate_str_length(arg, f"command[{i}]", _MAX_CMD_ARG)
+        except ValueError as e:
+            raise Refusal(str(e), "send it shorter, with no null byte") from None
+        if command:
             # A tool named by its catalog name runs as its binary (strings is
             # strings64.exe); a script keeps its name, which finds the script
             named = get_tool_def(command[0])
@@ -749,17 +780,9 @@ def create_server(config: WintoolsConfig | None = None) -> FastMCP:
                 != named.binary.lower().removesuffix(".exe")
             ):
                 command = [named.binary, *command[1:]]
-        from pathlib import Path
-
-        from wintools_mcp.tools.generic import run_command as _run
 
         start = time.monotonic()
         audit_id = jobs.RUN_ID.get() or audit._next_audit_id()  # a job's: its run id
-
-        from wintools_mcp import operation
-        from wintools_mcp.output import to_share_relative
-        from wintools_mcp.tools.generic import OUTPUT_FLAGS, free_folder
-
         cfg = get_config()
         # A run in a case gets its own new folder in the case, named by its
         # audit id; named now, so a relative input is read from that folder
@@ -779,31 +802,29 @@ def create_server(config: WintoolsConfig | None = None) -> FastMCP:
                 repr(produced_by)[:_MAX_ID] if bad_produced_by else produced_by
             )
 
-        def refused(why: str, suggestions: list[str]) -> dict:
-            """Nothing runs: the refusal is recorded, and answered loudly."""
-            audit.log(
-                tool="run_windows_command",
-                params=params,
-                result_summary={"error": why},
+        def refused(why: str, next_step: str) -> Refusal:
+            """Nothing runs: the refusal, recorded."""
+            return audited(
+                Refusal(why, next_step),
+                audit,
+                "run_windows_command",
+                params,
                 audit_id=audit_id,
                 elapsed_ms=(time.monotonic() - start) * 1000,
             )
-            return _utf8({"success": False, "error": why, "suggestions": suggestions})
 
         if bad_produced_by:
-            return refused(
+            raise refused(
                 bad_produced_by,
-                ["Pass produced_by as a list of the audit ids that made input_files"],
+                "send produced_by as a list of the audit ids that made input_files",
             )
 
         # Before any path is looked at: another system's is never touched
-        from wintools_mcp.scope import refusal
-
         why = refusal(
             command or [""], cfg.case_dir, cfg.share_root, op_dir, input_files
         )
         if why:
-            return refused(why, [])
+            raise refused(why, "change command as the error says")
 
         # Inputs: the server's own reading of the command. One the caller
         # lists that the reading didn't find is recorded as declared.
@@ -856,12 +877,10 @@ def create_server(config: WintoolsConfig | None = None) -> FastMCP:
                 and _in_share(t, cfg.share_root)
                 and not _seen(t)
             ):
-                return refused(
+                raise refused(
                     f"Can't see {t} over the share. A link to a file outside the "
                     "case isn't followed over the share.",
-                    [
-                        "Copy the file into the case first, then run the tool on the copy"
-                    ],
+                    "copy the file into the case first, then run the tool on the copy",
                 )
 
         # A relative path is read from the run's own new folder. One that
@@ -873,25 +892,99 @@ def create_server(config: WintoolsConfig | None = None) -> FastMCP:
                     continue
                 in_case = str(Path(cfg.case_dir) / t)
                 if not _seen(where(t)) and _seen(in_case):
-                    return refused(
+                    raise refused(
                         f"{t} is read from this run's own folder "
                         f"({to_share_relative(op_dir, cfg.share_root)}), and it "
                         f"isn't there. The case has it at {in_case}",
-                        [f"Give the full path: {in_case}"],
+                        f"give the full path in command: {in_case}",
                     )
 
         # Validate input files are accessible
         for fpath in [*parsed, *declared]:
-            p = Path(fpath)
-            if not p.exists():
-                return refused(
+            if not Path(fpath).exists():
+                raise refused(
                     f"Evidence path not accessible: {fpath}",
-                    [
-                        "Verify the SMB share is mounted and the case is activated",
-                        "If evidence is inside a VHDX/E01 mount, it needs to be "
-                        "staged to the case extractions directory first",
-                    ],
+                    "change the path, or tell the examiner: wintools can't see it "
+                    "over the share (a file inside a VHDX/E01 mount is copied to "
+                    "the case's extractions folder first)",
                 )
+
+        # The command itself, as the run will check it
+        try:
+            check_command(command, op_dir)
+        except (DenylistError, ToolNotInCatalogError) as e:
+            raise refused(
+                str(e),
+                "change command: list_windows_tools lists the tools that run "
+                "here, list_missing_windows_tools the ones not installed",
+            ) from None
+        except (WintoolsError, ValueError) as e:
+            raise refused(str(e), "change command as the error says") from None
+
+        return {
+            "command": command,
+            "start": start,
+            "audit_id": audit_id,
+            "op_dir": op_dir,
+            "binary": binary,
+            "td": td,
+            "params": params,
+            "where": where,
+            "out_flags": out_flags,
+            "writes": writes,
+            "parsed": parsed,
+            "declared": declared,
+            "detection_method": detection_method,
+        }
+
+    @job_tool(run_checks)
+    def run_windows_command(
+        command: list[str],
+        purpose: str,
+        timeout: int = 0,
+        save_output: bool = False,
+        input_files: list[str] | None = None,
+        produced_by: list[str] | None = None,
+    ) -> dict:
+        """Execute a catalog-approved forensic tool. Rejects unknown and denylisted binaries.
+
+        Args:
+            command: Command as list of strings. Name a case file by its
+                full path (get_share_info's case_dir): a relative path is
+                read from the run's own new folder in extractions.
+            purpose: Why this command is being run (audit trail).
+            timeout: Override timeout in seconds (0 = default).
+            save_output: Save stdout/stderr to files with SHA-256 hashes.
+            input_files: Files this command reads. Server auto-detects
+                as backup for cataloged tools.
+            produced_by: Audit ids of the steps that produced the files in
+                input_files (at most 256, each at most 256 characters).
+                Recorded on each input that is one of those files.
+        """
+        from pathlib import Path
+
+        from wintools_mcp import operation
+        from wintools_mcp.output import to_share_relative
+        from wintools_mcp.tools.generic import run_command as _run
+
+        # A call that can't go ahead raises a Refusal, recorded, before
+        # anything is made (in a job, already before it started)
+        checks = run_checks(
+            command, purpose, timeout, save_output, input_files, produced_by
+        )
+        command = checks["command"]
+        start = checks["start"]
+        audit_id = checks["audit_id"]
+        op_dir = checks["op_dir"]
+        binary = checks["binary"]
+        td = checks["td"]
+        params = checks["params"]
+        where = checks["where"]
+        out_flags = checks["out_flags"]
+        parsed = checks["parsed"]
+        declared = checks["declared"]
+        detection_method = checks["detection_method"]
+        cfg = get_config()
 
         def path_record(fpath: str, how: str) -> dict:
             p = Path(fpath)
@@ -1171,28 +1264,20 @@ def create_server(config: WintoolsConfig | None = None) -> FastMCP:
             )
             return _utf8(response)
         except Exception as e:
-            elapsed = time.monotonic() - start
             logger.error(
                 "Unexpected error in run_windows_command(%s): %s",
                 command,
                 e,
                 exc_info=True,
             )
-            response = build_response(
-                tool_name="run_windows_command",
-                success=False,
-                data=None,
+            raise audited(
+                unexpected("wintools-mcp", "run_windows_command", e),
+                audit,
+                "run_windows_command",
+                {"command": command, "purpose": purpose},
                 audit_id=audit_id,
-                error=f"Unexpected error: {e}",
-            )
-            audit.log(
-                tool="run_windows_command",
-                params={"command": command, "purpose": purpose},
-                result_summary={"error": f"Unexpected: {e}"},
-                audit_id=audit_id,
-                elapsed_ms=elapsed * 1000,
-            )
-            return _utf8(response)
+                elapsed_ms=(time.monotonic() - start) * 1000,
+            ) from e
 
     # Per-tool wrappers removed in FU-3 consolidation.
     # All tool execution goes through run_windows_command() which validates

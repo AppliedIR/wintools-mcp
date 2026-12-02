@@ -102,6 +102,15 @@ def _run(tools, tool, write=None, stdout=b"tool output line\n", calls=None, **ar
         return run(purpose="row", **args)
 
 
+def _refused(tools, tool, write=None, calls=None, **args) -> dict:
+    """The refusal a call raises, as the reply the caller gets."""
+    from wintools_mcp.refusal import Refusal
+
+    with pytest.raises(Refusal) as refused:
+        _run(tools, tool, write, calls=calls, **args)
+    return refused.value.payload()
+
+
 def _entries(case: Path) -> list[dict]:
     log = case / "audit" / "wintools-mcp.jsonl"
     lines = log.read_text().splitlines() if log.exists() else []
@@ -348,10 +357,10 @@ def test_a_relative_input_in_a_case_is_read_from_the_runs_folder(
     monkeypatch.chdir(case / "evidence")
     (case / "evidence" / "here.evtx").write_bytes(b"E")
     calls = []
-    resp = _run(
+    resp = _refused(
         tools, "evtxecmd", _csv, calls=calls, command=["EvtxECmd", "-f", "here.evtx"]
     )
-    assert resp["success"] is False and "not accessible" in resp["error"], resp
+    assert "not accessible" in resp["error"], resp
     assert calls == []  # never run against a file it wouldn't have read
 
 
@@ -382,10 +391,10 @@ def test_a_relative_input_is_never_read_from_a_dead_runs_folder(
     dead.mkdir(parents=True)
     (dead / "here.evtx").write_bytes(b"LEFT BY THE DEAD RUN")
     calls = []
-    resp = _run(
+    resp = _refused(
         tools, "evtxecmd", _csv, calls=calls, command=["EvtxECmd", "-f", "here.evtx"]
     )
-    assert resp["success"] is False and "not accessible" in resp["error"], resp
+    assert "not accessible" in resp["error"], resp
     assert "wintools-row-000002-2" in resp["error"]
     assert calls == []  # nothing ran; the refusal alone is recorded
     (entry,) = _entries(case)

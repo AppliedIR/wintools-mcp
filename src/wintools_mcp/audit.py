@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 
 _share_error = ""  # why the case folder's share can't be read, or ""
 _share_lock = threading.Lock()
+_write_lock = threading.Lock()
 
 
 def _set_share_error(reason: str) -> None:
@@ -284,7 +285,8 @@ class AuditWriter:
             return False
         try:
             log_file = audit_dir / f"{self.mcp_name}.jsonl"
-            with open(log_file, "a", encoding="utf-8") as f:
+            # one entry at a time: a job's refusal is written while a run is
+            with _write_lock, open(log_file, "a", encoding="utf-8") as f:
                 f.write(json.dumps(entry, default=str) + "\n")
                 f.flush()
                 os.fsync(f.fileno())

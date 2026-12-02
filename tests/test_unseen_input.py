@@ -19,6 +19,7 @@ from test_names_and_binaries import _csv
 from test_run_records import (  # noqa: F401  (fixtures)
     _entries,
     _evtx,
+    _refused,
     _run,
     case,
     tools,
@@ -29,10 +30,11 @@ def test_a_link_out_of_the_case_is_refused_and_recorded(case, tools, tmp_path): 
     link = case / "evidence" / "triage-link.csv"  # registered where it lies
     link.symlink_to(tmp_path / "srv" / "triage.csv")  # not there for the share
     calls: list = []
-    resp = _run(tools, "sigcheck", calls=calls, command=["sigcheck", "-h", str(link)])
-    assert resp["success"] is False and calls == []  # nothing ran
+    command = ["sigcheck", "-h", str(link)]
+    resp = _refused(tools, "sigcheck", calls=calls, command=command)
+    assert calls == []  # nothing ran
     assert f"Can't see {link} over the share" in resp["error"]
-    assert any("Copy the file into the case" in s for s in resp["suggestions"])
+    assert resp["next_step"].startswith("copy the file into the case first")
     (entry,) = _entries(case)
     assert entry["result_summary"]["error"] == resp["error"]
     assert entry["params"]["command"] == ["sigcheck", "-h", str(link)]
@@ -71,8 +73,8 @@ def test_a_bare_path_on_the_share_not_there_yet_is_refused(case, tools):  # noqa
     acquisition."""
     dest = case / "evidence" / "new-memory.raw"
     calls: list = []
-    resp = _run(tools, "winpmem", calls=calls, command=["winpmem", str(dest)])
-    assert resp["success"] is False and calls == []
+    resp = _refused(tools, "winpmem", calls=calls, command=["winpmem", str(dest)])
+    assert calls == []
     assert f"Can't see {dest} over the share" in resp["error"]
 
 
@@ -86,8 +88,9 @@ def test_a_missing_path_off_the_share_is_not_checked(case, tools, tmp_path):  # 
 def test_a_named_input_that_is_not_there_is_refused_on_the_record(case, tools):  # noqa: F811
     gone = case / "evidence" / "Gone.evtx"
     calls: list = []
-    resp = _run(tools, "evtxecmd", calls=calls, command=["EvtxECmd", "-f", str(gone)])
-    assert resp["success"] is False and calls == []
+    command = ["EvtxECmd", "-f", str(gone)]
+    resp = _refused(tools, "evtxecmd", calls=calls, command=command)
+    assert calls == []
     assert resp["error"] == f"Evidence path not accessible: {gone}"
     (entry,) = _entries(case)
     assert entry["result_summary"]["error"] == resp["error"]
@@ -118,8 +121,9 @@ def test_a_path_that_errors_over_the_share_is_refused_not_run(case, tools, monke
     monkeypatch.setattr(Path, "exists", exists)
     monkeypatch.setattr(Path, "is_file", is_file)
     calls: list = []
-    resp = _run(tools, "sigcheck", calls=calls, command=["sigcheck", "-h", str(target)])
-    assert resp["success"] is False and calls == []
+    command = ["sigcheck", "-h", str(target)]
+    resp = _refused(tools, "sigcheck", calls=calls, command=command)
+    assert calls == []
     assert f"Can't see {target}" in resp["error"]
 
 
@@ -130,8 +134,8 @@ def test_a_path_by_another_name_for_the_share_is_checked(case, tools, tmp_path):
     drive.symlink_to(case, target_is_directory=True)
     missing = drive / "evidence" / "triage.csv"
     calls: list = []
-    resp = _run(
+    resp = _refused(
         tools, "sigcheck", calls=calls, command=["sigcheck", "-h", str(missing)]
     )
-    assert resp["success"] is False and calls == []
+    assert calls == []
     assert f"Can't see {missing} over the share" in resp["error"]

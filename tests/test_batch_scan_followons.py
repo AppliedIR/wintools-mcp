@@ -138,6 +138,15 @@ def test_an_error_naming_an_undecodable_file_can_be_sent(case, monkeypatch, erro
     with open(raw, "wb") as f:
         f.write(b"MZbad")
     fn = srv.create_server()._tool_manager._tools["run_windows_command"].fn.__wrapped__
+    if error is RuntimeError:  # its text isn't sent: the type, and a next step
+        from wintools_mcp.refusal import Refusal, refusal_result
+
+        with pytest.raises(Refusal) as raised:
+            fn(command=["sigcheck", os.fsdecode(raw)], purpose="check")
+        sent = json.loads(refusal_result(raised.value).content[0].text)
+        assert "(RuntimeError)" in sent["error"] and "bad" not in sent["error"]
+        assert sent["next_step"].startswith("tell the examiner:")
+        return
     r = fn(command=["sigcheck", os.fsdecode(raw)], purpose="check")
     sent = json.loads(pydantic_core.to_json(r))
     assert (
@@ -155,7 +164,8 @@ def test_a_folder_of_only_unreadable_entries_names_them(case, ran):  # noqa: F81
     folder.mkdir(parents=True)
     _loop(folder)
     r = _scan(folder)
-    assert ran == [] and r["error"].startswith("No files matching")
+    assert ran == [] and r["note"].startswith("No files matching")
+    assert "error" not in r and r["results"] == []
     assert len(r["errors"]) == 2 and all("[Errno 40]" in e for e in r["errors"])
 
 
@@ -163,7 +173,8 @@ def test_unreadable_entries_beside_files_the_filter_leaves_out_are_named(case, r
     folder = _files(case / "evidence" / "loop-and-text", ["notes.txt"])
     _loop(folder)
     r = _scan(folder, filter_pattern="*.exe")
-    assert ran == [] and r["error"].startswith("No files matching '*.exe'")
+    assert ran == [] and r["note"].startswith("No files matching '*.exe'")
+    assert "error" not in r
     assert {e.split(":")[0] for e in r["errors"]} == {
         str(folder / "loop_a"),
         str(folder / "loop_b"),
@@ -174,4 +185,6 @@ def test_a_folder_with_no_match_says_which_subfolders_it_left(case, ran):  # noq
     folder = _files(case / "evidence" / "no-match", ["notes.txt"])
     _files(folder / "sub", ["deep.exe"])
     r = _scan(folder, filter_pattern="*.exe")
-    assert ran == [] and r["note"] == "1 subfolder not scanned"
+    assert ran == [] and "error" not in r
+    note = f"No files matching '*.exe' in {folder}, 1 subfolder not scanned"
+    assert r["note"] == note

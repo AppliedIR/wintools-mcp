@@ -22,6 +22,7 @@ from test_run_records import case  # noqa: F401  (fixture)
 
 from wintools_mcp import server as srv
 from wintools_mcp.catalog import load_catalog
+from wintools_mcp.refusal import Refusal
 from wintools_mcp.tools import generic
 
 
@@ -34,8 +35,9 @@ def _eula_accepted(monkeypatch):
 
 def _refused(tmp_path, command, says):
     resp, asked, argvs = _call(tmp_path, command)
-    assert resp["success"] is False, resp
+    assert resp.get("refused"), resp  # before anything ran
     assert re.search(says, resp["error"]), resp["error"]
+    assert resp["next_step"].startswith("change command"), resp
     assert argvs == []
     return resp, asked
 
@@ -114,13 +116,13 @@ def test_a_declared_input_on_another_system_is_refused(
     stats,
 ):
     run = srv.create_server()._tool_manager._tools["run_windows_command"].fn.__wrapped__
-    resp = run(
-        purpose="row",
-        command=["strings", "x.bin"],
-        input_files=[r"\\evilhost\share\list.txt"],
-    )
-    assert resp["success"] is False
-    assert "another system (evilhost)" in resp["error"], resp["error"]
+    with pytest.raises(Refusal) as refused:
+        run(
+            purpose="row",
+            command=["strings", "x.bin"],
+            input_files=[r"\\evilhost\share\list.txt"],
+        )
+    assert "another system (evilhost)" in str(refused.value)
     assert stats == []
 
 
@@ -177,13 +179,13 @@ def test_another_system_is_refused_before_any_path_is_looked_at(
     stats,
 ):
     run = srv.create_server()._tool_manager._tools["run_windows_command"].fn.__wrapped__
-    resp = run(
-        purpose="row",
-        command=["strings", r"\\evilhost\share\x.bin"],
-        input_files=[r"\\evilhost\share\y.bin"],
-    )
-    assert resp["success"] is False
-    assert "another system (evilhost)" in resp["error"], resp["error"]
+    with pytest.raises(Refusal) as refused:
+        run(
+            purpose="row",
+            command=["strings", r"\\evilhost\share\x.bin"],
+            input_files=[r"\\evilhost\share\y.bin"],
+        )
+    assert "another system (evilhost)" in str(refused.value)
     assert stats == []
 
 
@@ -419,13 +421,17 @@ def test_autorunsc_with_no_case_is_refused():
 
 
 def _batch(tool, directory):
+    """The refusal batch_scan raises, as the reply the caller gets."""
     fn = srv.create_server()._tool_manager._tools["batch_scan"].fn.__wrapped__
-    return fn(tool=tool, directory=directory)
+    with pytest.raises(Refusal) as refused:
+        fn(tool=tool, directory=directory)
+    return refused.value.payload()
 
 
 def test_batch_scan_refuses_a_folder_on_another_system(scan_case, ran):  # noqa: F811
     resp = _batch("sigcheck", r"\\evilhost\share\files")
-    assert "another system" in resp.get("error", ""), resp
+    assert "another system" in resp["error"], resp
+    assert resp["next_step"] == "change tool or directory as the error says"
     assert ran == []
 
 
@@ -434,7 +440,7 @@ def test_batch_scan_refuses_a_tool_in_its_live_mode(scan_case, ran):  # noqa: F8
     folder.mkdir(parents=True)
     (folder / "a.exe").write_bytes(b"MZ")
     resp = _batch("autorunsc", str(folder))
-    assert "without -z" in resp.get("error", ""), resp
+    assert "without -z" in resp["error"], resp
     assert ran == []
 
 

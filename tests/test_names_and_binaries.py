@@ -15,6 +15,7 @@ import pytest
 from test_run_records import _evtx, _popen, case  # noqa: F401  (fixture)
 
 from wintools_mcp import server as srv
+from wintools_mcp.refusal import Refusal
 from wintools_mcp.tools import generic
 
 
@@ -27,7 +28,8 @@ def _eula_accepted(monkeypatch):
 
 def _call(tmp_path, command, write=None):
     """run_windows_command with a stand-in for every tool: (response, the
-    names find_tool was asked for, the argv that ran)."""
+    names find_tool was asked for, the argv that ran). A call refused before
+    anything ran answers its refusal, marked refused."""
     exe = tmp_path / "Tools" / "tool.exe"
     exe.parent.mkdir(exist_ok=True)
     exe.write_bytes(b"MZ-tool")
@@ -44,7 +46,10 @@ def _call(tmp_path, command, write=None):
             side_effect=_popen(write, calls=calls),
         ),
     ):
-        resp = run(purpose="row", command=command)
+        try:
+            resp = run(purpose="row", command=command)
+        except Refusal as e:
+            resp = {"refused": True, **e.payload()}
     return resp, asked, [c[0] for c in calls]
 
 
@@ -94,5 +99,6 @@ def test_the_catalog_resolves_a_name_or_a_binary_in_any_folder():
 
 def test_a_former_script_tool_is_not_in_the_catalog(case, tmp_path):  # noqa: F811
     resp, asked, ran = _call(tmp_path, ["Get-InjectedThreadEx", "-Aggressive"])
-    assert resp["success"] is False and asked == [] and ran == [], resp
-    assert "not in the approved tool catalog" in str(resp), resp
+    assert resp["refused"] and asked == [] and ran == [], resp
+    assert "not in the approved tool catalog" in resp["error"], resp
+    assert "list_windows_tools" in resp["next_step"]

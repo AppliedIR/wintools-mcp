@@ -219,11 +219,19 @@ def suggest_tools(artifact_type: str, question: str = "") -> dict:
     Returns an enriched envelope with suggestions, advisories, corroboration,
     cross-MCP checks, and discipline reminders.
     """
+    from wintools_mcp.refusal import Refusal
+
     if not fk_loader:
-        return {"suggestions": [], "error": "forensic-knowledge not available"}
+        raise Refusal(
+            "forensic-knowledge not available",
+            "tell the examiner: wintools has no forensic-knowledge package installed",
+        )
 
     if not artifact_type or not isinstance(artifact_type, str):
-        return {"suggestions": [], "error": "artifact_type must be a non-empty string"}
+        raise Refusal(
+            "artifact_type must be a non-empty string",
+            'send artifact_type, an artifact\'s name (e.g. "evtx" or "prefetch")',
+        )
 
     # Resolve aliases
     artifact_names = ARTIFACT_ALIASES.get(artifact_type.lower(), [artifact_type])

@@ -23,6 +23,7 @@ from test_run_records import _csv, _entries, _evtx, _run, sha
 from wintools_mcp import operation
 from wintools_mcp.config import get_config
 from wintools_mcp.exceptions import ExecutionError, ExecutionTimeoutError
+from wintools_mcp.refusal import Refusal
 from wintools_mcp.tools import generic
 
 case, tools = trr.case, trr.tools  # fixtures
@@ -151,7 +152,7 @@ NO_FOLDER = {  # row: (what fails, as what, named in the error)
     "guard-run-folder-fails": (
         "_make_dir",
         lambda path: "can't make it",
-        "",  # its reply has no exit_code: base's KeyError, as before
+        "can't make it",  # a started run's failure: its data
     ),
     "no-temp-folder": (None, None, "wtemp"),
 }
@@ -203,10 +204,10 @@ RAISES = {  # row: (what execute raises, the folder stays, the error starts with
     "timeout": (ExecutionTimeoutError("timed out after 300s"), False, ""),
     "other-exception": (OSError(5, "Access is denied"), False, ""),
     "timeout-stays": (ExecutionTimeoutError("Command timed out: WxTCmd"), True, ""),
-    "unexpected-stays": (
+    "unexpected-stays": (  # its type only: the folder is in the server log
         PermissionError(13, "Access is denied"),
         True,
-        "Unexpected error: [Errno 13] Access is denied",
+        "wintools-mcp failed unexpectedly on run_windows_command (RuntimeError)",
     ),
     "tool-error-stays": (
         ExecutionError("OS error executing WxTCmd: [WinError 5]"),
@@ -232,15 +233,16 @@ def test_the_work_folder_goes_or_is_named_whatever_the_run_raises(
     monkeypatch.setattr(generic, "execute", run)
     try:
         resp = _run(wx, "wxtcmd", None, command=_wx(case))
-    except OSError as e:
-        resp = {"success": False, "error": str(e)}
+    except Refusal as e:  # unexpected: raised, as its type and a next step
+        resp = {"success": False, **e.payload()}
     finally:
         if Path(seen["cwd"]).exists():
             os.chmod(seen["cwd"], 0o700)
     err = resp.get("error") or ""
+    named = stays and "unexpectedly" not in start
     assert _inside(seen["cwd"], wtemp) and resp["success"] is False, (seen, resp)
     assert Path(seen["cwd"]).exists() is stays, seen
-    assert (seen["cwd"] in err) is stays and err.startswith(start), err
+    assert (seen["cwd"] in err) is named and err.startswith(start), err
     if isinstance(exc, ExecutionTimeoutError):
         assert resp.get("stopped") == "timeout", resp
 
@@ -406,8 +408,8 @@ REFUSED = {  # row: WxTCmd's arguments, the one named; refused before anything
 def test_wxtcmd_argument_refused_before_anything(case, wx, wtemp, row):
     args, named = REFUSED[row](_paths(case))
     calls, before = [], _runs(case)
-    resp = _run(wx, "wxtcmd", _csv, calls=calls, command=["WxTCmd", *args])
-    assert not calls and resp["success"] is False, resp
+    resp = trr._refused(wx, "wxtcmd", _csv, calls=calls, command=["WxTCmd", *args])
+    assert not calls and resp["next_step"].startswith(("change", "give")), resp
     assert named in resp["error"], resp["error"]
     assert _runs(case) == before and not list(wtemp.iterdir()), _runs(case)
 
@@ -555,6 +557,8 @@ def test_wxtcmd_reads_a_copy_of_its_input(case, wx, wtemp, monkeypatch, row):
         command = [Path(wx[tool]).stem, *argv]
         kw = {"command": command, "input_files": decl or None}
         resp = _run(wx, tool, stand_in, calls=calls, **kw)
+    except Refusal as e:  # refused before it started: the reply it sends
+        resp = {"success": False, **e.payload()}
     finally:
         if made and made.exists():
             made.chmod(0o600)

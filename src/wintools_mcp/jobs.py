@@ -28,9 +28,12 @@ import asyncio
 import contextvars
 import copy
 import itertools
+import logging
 import os
 from dataclasses import dataclass, field
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 WAIT_SECONDS = float(os.environ.get("WINTOOLS_WAIT_SECONDS", "60"))
 QUEUE_LIMIT = 4
@@ -154,8 +157,15 @@ async def start(tool: str, run_id: str, op_folder: str, work) -> dict:
     async def run() -> None:
         try:
             reply = await work(began)
-        except Exception as e:  # noqa: BLE001 - the run failed: say why
-            reply = {"success": False, "error": f"{type(e).__name__}: {e}"}
+        except Exception as e:  # noqa: BLE001 - the run failed: its reply says so
+            from wintools_mcp.refusal import Refusal, unexpected
+
+            failure = e
+            if not isinstance(failure, Refusal):
+                logger.error("%s run %s failed", tool, run_id, exc_info=True)
+                failure = unexpected("wintools-mcp", tool, e)
+            # a started run's failure is its data, with the next step in it
+            reply = {"success": False, **failure.payload()}
         job.reply, job.state = reply, outcome(reply)
         job.finished = next(_finish_order)
         job.done.set()

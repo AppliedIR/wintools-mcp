@@ -109,8 +109,8 @@ def _make_dir(path: str) -> str | None:
 
         if not establish_smb_session(get_config()):
             return (
-                "SMB session expired -- cannot write to case directory. "
-                "Check health endpoint for smb_session status."
+                "SMB session expired -- cannot write to case directory. Tell the "
+                "examiner: wintools' SMB session to the case share has expired"
             )
         os.makedirs(path, exist_ok=True)
     return None
@@ -343,25 +343,10 @@ def _accept_eula(command: list[str], td) -> str:
     )
 
 
-def run_command(
-    command: list[str],
-    *,
-    purpose: str = "",
-    timeout: int | None = None,
-    save_output: bool = False,
-    save_dir: str | None = None,
-    cwd: str | None = None,
-    no_cache: bool = False,
-    input_files: list[str] | None = None,
-    op_dir: str | None = None,
-    companions: list[str] | None = None,
-) -> dict:
-    """Execute a catalog-approved command with denylist enforcement.
-
-    With ``op_dir`` (a run in a case) the tool runs in that folder, made
-    empty first, its injected output goes there, and so does its stdout as
-    the bytes it wrote. The result names the tool's file (``tool_path``).
-    """
+def check_command(command: list[str], op_dir: str | None = None) -> str:
+    """What run_command checks before anything is made or run, so a caller
+    can refuse before it starts: the tool's file, or DenylistError,
+    ToolNotInCatalogError, OutOfScopeError or ValueError."""
     if not command:
         raise ValueError("Empty command")
 
@@ -388,24 +373,6 @@ def run_command(
             f"Tool '{binary_name}' is in the catalog but not installed on this system. "
             f"Use list_missing_windows_tools() for installation guidance."
         )
-    command = [resolved] + command[1:]
-    tool_path = resolved
-
-    # Nothing runs into a share that isn't the active case: checked here,
-    # after the caller's own pre-work, right before anything is created
-    from wintools_mcp.share_guard import before_write
-
-    before_write()
-
-    # Cache lookup (Feature 4) -- after validation + resolution. Never in a
-    # case: a cached reply isn't a run, and every run is recorded
-    cache_key = None
-    if not no_cache and not save_output and not get_config().case_dir:
-        cache_key = _cache_key(command, input_files, cwd=cwd, tool=tool_path)
-        cached = _cache_get(cache_key)
-        if cached is not None:
-            logger.info("Cache hit for %s", command[0])
-            return cached
 
     # Sanitize extra args
     sanitize_extra_args(command[1:], tool_name=binary_name)
@@ -438,14 +405,59 @@ def run_command(
         ):
             validate_input_path(arg)
     td = get_tool_def(binary_name)
-    local = bool(op_dir and td and td.local_work_folder)
-    if local:
+    if op_dir and td and td.local_work_folder:
         _local_args(command[1:], td)
     if op_dir:
         validate_input_path(op_dir)
+    return resolved
+
+
+def run_command(
+    command: list[str],
+    *,
+    purpose: str = "",
+    timeout: int | None = None,
+    save_output: bool = False,
+    save_dir: str | None = None,
+    cwd: str | None = None,
+    no_cache: bool = False,
+    input_files: list[str] | None = None,
+    op_dir: str | None = None,
+    companions: list[str] | None = None,
+) -> dict:
+    """Execute a catalog-approved command with denylist enforcement.
+
+    With ``op_dir`` (a run in a case) the tool runs in that folder, made
+    empty first, its injected output goes there, and so does its stdout as
+    the bytes it wrote. The result names the tool's file (``tool_path``).
+    """
+    resolved = check_command(command, op_dir)
+    binary_name = Path(command[0]).name
+    command = [resolved] + command[1:]
+    tool_path = resolved
+
+    # Nothing runs into a share that isn't the active case: checked here,
+    # after the caller's own pre-work, right before anything is created
+    from wintools_mcp.share_guard import before_write
+
+    before_write()
+
+    # Cache lookup (Feature 4) -- after validation + resolution. Never in a
+    # case: a cached reply isn't a run, and every run is recorded
+    cache_key = None
+    if not no_cache and not save_output and not get_config().case_dir:
+        cache_key = _cache_key(command, input_files, cwd=cwd, tool=tool_path)
+        cached = _cache_get(cache_key)
+        if cached is not None:
+            logger.info("Cache hit for %s", command[0])
+            return cached
+
+    td = get_tool_def(binary_name)
+    local = bool(op_dir and td and td.local_work_folder)
+    if op_dir:
         error = _make_dir(str(Path(op_dir).parent))
         if error:
-            return {"error": error}
+            raise WintoolsError(error)
         op_dir = _new_folder(op_dir)
         cwd = cwd or op_dir
     if cwd:
@@ -469,7 +481,7 @@ def run_command(
                 if not op_dir:
                     error = _make_dir(output_dir)
                     if error:
-                        return {"error": error}
+                        raise WintoolsError(error)
                 command.extend([td.output_flag, output_dir])
                 logger.info("Auto-injected output: %s %s", td.output_flag, output_dir)
                 from wintools_mcp.output import to_share_relative

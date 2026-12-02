@@ -23,7 +23,7 @@ from wintools_mcp.config import WintoolsConfig
 
 def test_another_tools_input_flag_names_a_file_not_a_drive(case, tmp_path):  # noqa: F811
     resp, _, ran = _call(tmp_path, ["bstrings.exe", "-f", "C"])
-    assert resp["success"] is False and ran == []
+    assert resp["refused"] and ran == []
     named = Path(resp["error"].removeprefix("Evidence path not accessible: "))
     assert (named.name, named.parent.parent) == (
         "C",
@@ -34,7 +34,7 @@ def test_another_tools_input_flag_names_a_file_not_a_drive(case, tmp_path):  # n
 def test_kape_target_mode_on_a_drive_is_refused(case, tmp_path):  # noqa: F811
     args = ["--tsource", "C", "--target", "KapeTriage", "--tdest", str(case / "out")]
     resp, _, ran = _call(tmp_path, ["kape.exe", *args])
-    assert resp["success"] is False and ran == [], resp
+    assert resp["refused"] and ran == [], resp
     assert "target mode collects from a drive" in resp["error"]
 
 

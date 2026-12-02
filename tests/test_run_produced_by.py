@@ -23,7 +23,16 @@ from unittest.mock import patch
 import anyio
 import pytest
 from mcp.server.fastmcp.exceptions import ToolError
-from test_run_records import _csv, _entries, _evtx, _popen, _run, case, tools  # noqa: F401
+from test_run_records import (  # noqa: F401  (fixtures)
+    _csv,
+    _entries,
+    _evtx,
+    _popen,
+    _refused,
+    _run,
+    case,
+    tools,
+)
 
 from wintools_mcp import server as srv
 
@@ -202,7 +211,7 @@ def test_produced_by_at_each_cap_is_taken(case, tools, good):  # noqa: F811
 def test_a_bad_produced_by_is_refused_and_nothing_runs(case, tools, bad):  # noqa: F811
     ev = _evtx(case)
     calls: list = []
-    resp = _run(
+    resp = _refused(
         tools,
         "evtxecmd",
         _csv,
@@ -211,8 +220,8 @@ def test_a_bad_produced_by_is_refused_and_nothing_runs(case, tools, bad):  # noq
         input_files=[str(ev)],
         produced_by=bad,
     )
-    assert resp["success"] is False
     assert "produced_by" in resp["error"]
+    assert resp["next_step"].startswith("send produced_by as a list")
     assert calls == []
     (entry,) = _entries(case)
     assert "produced_by" in entry["result_summary"]["error"]
