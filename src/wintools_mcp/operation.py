@@ -8,8 +8,10 @@ is recorded ``pending``, and SIFT hashes it in place.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import stat
 import threading
 from pathlib import Path
 
@@ -17,6 +19,10 @@ from wintools_mcp.output import _chunked_sha256, to_share_relative
 
 # Bigger files are hashed on SIFT, not here
 HASH_LIMIT = 1_000_000_000
+# A folder input's members are hashed here within these (sift-common's
+# file_identity limits); over them the folder is recorded without a digest
+FOLDER_FILES = 10_000
+FOLDER_BYTES = 2_000_000_000
 
 _tool_hashes: dict[tuple[str, int, int], str] = {}
 _tool_lock = threading.Lock()
@@ -39,6 +45,45 @@ def file_record(path: str | Path, share_root: str) -> dict:
     else:
         record["sha256"] = _chunked_sha256(p)
     return record
+
+
+def folder_digest(pairs) -> str:
+    """sift-common's file_identity.folder_digest, copied (this package installs
+    without sift-common): compact JSON of the sorted (path relative to the
+    folder with '/', member SHA-256) pairs, hashed. One vector in both
+    repos' tests pins the two to one formula."""
+    data = json.dumps(sorted(map(list, pairs)), separators=(",", ":"))
+    return hashlib.sha256(data.encode()).hexdigest()
+
+
+def folder_record(path: str | Path) -> dict | bool:
+    """``{files, bytes, sha256}`` for a folder input, as sift's tracer reads
+    one. True (no digest) when it holds no file, a link, a reparse point or a
+    special file, a member over HASH_LIMIT, more than FOLDER_FILES files or
+    FOLDER_BYTES bytes, or a part that can't be read."""
+    root, members, size, errors = Path(path), [], 0, []
+    for top, dirs, names in os.walk(root, onerror=errors.append):
+        for n in [*dirs, *names]:
+            try:  # listed, then removed or denied
+                st = os.lstat(os.path.join(top, n))
+            except OSError:
+                return True
+            kind = stat.S_ISDIR if n in dirs else stat.S_ISREG
+            if not kind(st.st_mode) or getattr(st, "st_reparse_tag", 0):
+                return True
+            if n in names:
+                members.append(Path(top, n))
+                size += st.st_size
+                over = len(members) > FOLDER_FILES or size > FOLDER_BYTES
+                if over or st.st_size > HASH_LIMIT:  # stop here, not after the walk
+                    return True
+    if errors or not members:
+        return True
+    try:
+        pairs = [(m.relative_to(root).as_posix(), _chunked_sha256(m)) for m in members]
+    except OSError:
+        return True
+    return {"files": len(pairs), "bytes": size, "sha256": folder_digest(pairs)}
 
 
 def listing(folder: str | Path) -> dict[str, tuple[int, int]]:
