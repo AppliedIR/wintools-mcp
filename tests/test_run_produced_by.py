@@ -6,7 +6,8 @@ the caller listed in ``input_files``, whether the command names that file too
 or not; an input the caller didn't list carries none. A bad ``produced_by``
 is refused, and nothing runs: a wrong type by the MCP layer's argument check,
 with no audit entry, as for any typed parameter; a list of strings that breaks
-a cap (256 ids, each 1 to 256 characters, no NUL) by the tool, audited. A call
+a cap (256 ids, each 1 to 256 characters, no NUL) by the tool, audited. A string
+that parses as a JSON list is taken by the MCP layer as that list. A call
 without one records what it always did.
 
 The share is a local folder that is the active case; the tool is a stand-in
@@ -15,6 +16,7 @@ file, and Popen is replaced. No process starts. Values are synthetic.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from unittest.mock import patch
 
@@ -128,6 +130,38 @@ def test_a_wrong_type_is_refused_by_the_mcp_layer_and_nothing_runs(case, tools, 
         anyio.run(server.call_tool, "run_windows_command", args)
     assert calls == []
     assert [e for e in _entries(case) if e["tool"] == "run_windows_command"] == []
+
+
+def test_a_json_list_string_through_the_mcp_layer_is_taken_as_the_list(case, tools):  # noqa: F811
+    """The MCP layer parses a string that is a JSON list (spec Rev 3.1)."""
+    ev = _evtx(case)
+    calls: list = []
+    args = {
+        "command": ["EvtxECmd", "-f", str(ev)],
+        "purpose": "row",
+        "input_files": [str(ev)],
+        "produced_by": json.dumps(IDS),
+    }
+    server = srv.create_server()
+    with (
+        patch(
+            "wintools_mcp.tools.generic.find_tool",
+            side_effect=lambda name: tools["evtxecmd"],
+        ),
+        patch(
+            "wintools_mcp.executor.subprocess.Popen",
+            side_effect=_popen(_csv, calls=calls),
+        ),
+    ):
+        result = anyio.run(server.call_tool, "run_windows_command", args)
+    resp = json.loads(result[0].text)
+    assert resp["success"] is True, resp
+    assert len(calls) == 1
+    (entry,) = [e for e in _entries(case) if e["tool"] == "run_windows_command"]
+    assert entry["params"]["produced_by"] == IDS
+    for inputs in (entry["inputs"], resp["inputs"]):
+        (record,) = inputs
+        assert record["produced_by"] == IDS
 
 
 @pytest.mark.parametrize(
