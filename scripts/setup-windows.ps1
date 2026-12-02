@@ -36,6 +36,7 @@
     on this system.
 
 .PARAMETER Standalone
+    Deprecated; removed in 0.7.0. Join wintools-mcp to SIFT instead.
     Install in standalone mode without SIFT integration. Case directory
     and audit trail are stored locally instead of on a shared SMB mount.
 
@@ -105,7 +106,8 @@
     .\setup-windows.ps1
 
 .EXAMPLE
-    # Interactive standalone install (no SIFT needed)
+    # Interactive standalone install (no SIFT needed) (deprecated; use
+    # .\setup-windows.ps1 to join SIFT)
     .\setup-windows.ps1 -Standalone
 
 .EXAMPLE
@@ -113,7 +115,8 @@
     .\setup-windows.ps1 -NonInteractive -AcknowledgeSecurityHole
 
 .EXAMPLE
-    # Non-interactive standalone with custom directory
+    # Non-interactive standalone with custom directory (deprecated; use
+    # .\setup-windows.ps1 to join SIFT)
     .\setup-windows.ps1 -Standalone -NonInteractive -AcknowledgeSecurityHole -InstallDir "D:\Forensics\vhir"
 
 .EXAMPLE
@@ -121,7 +124,8 @@
     .\setup-windows.ps1 -Examiner "steve" -Port 8443
 
 .EXAMPLE
-    # Deployment: Solo analyst, one Windows VM
+    # Deployment: Solo analyst, one Windows VM (deprecated; use
+    # .\setup-windows.ps1 to join SIFT)
     #   1. Install forensic tools (Zimmerman, Hayabusa, Sysinternals)
     #   2. Run this installer in standalone mode
     #   3. Configure your LLM client to connect to this machine
@@ -143,7 +147,8 @@
         -GatewayHost 10.0.0.1 -JoinCode "ABCD-EFGH" -Examiner "analyst1"
 
 .EXAMPLE
-    # Standalone, in another install directory. The installer downloads
+    # Standalone, in another install directory (deprecated; use
+    # .\setup-windows.ps1 to join SIFT). The installer downloads
     # wintools-mcp from GitHub and its packages from PyPI, so it needs
     # internet access to both: it can't install in an air-gapped lab.
     .\setup-windows.ps1 -Standalone -InstallDir "E:\vhir"
