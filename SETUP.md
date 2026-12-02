@@ -39,7 +39,7 @@ The installer runs 7 phases: prerequisites, install, examiner identity, tool sca
 Set-ExecutionPolicy -Scope Process Bypass -Force; .\setup-windows.ps1
 ```
 
-**Standalone** — Independent operation without a SIFT workstation. Case directory and audit trail stored locally on this machine.
+**Standalone** (deprecated; removed in 0.7.0) — Independent operation without a SIFT workstation. Case directory and audit trail stored locally on this machine.
 
 ```powershell
 Set-ExecutionPolicy -Scope Process Bypass -Force; .\setup-windows.ps1 -Standalone
@@ -50,7 +50,7 @@ Set-ExecutionPolicy -Scope Process Bypass -Force; .\setup-windows.ps1 -Standalon
 | Switch | Description |
 |--------|-------------|
 | `-AcknowledgeSecurityHole` | Bypass the interactive security prompt (required for `-NonInteractive`) |
-| `-Standalone` | Local case directory instead of SMB to SIFT |
+| `-Standalone` | Local case directory instead of SMB to SIFT (deprecated; removed in 0.7.0) |
 | `-NonInteractive` | No prompts, use defaults for all options |
 | `-InstallDir PATH` | Installation directory (default: `C:\Tools\vhir`) |
 | `-Examiner NAME` | Examiner slug (default: Windows username) |
@@ -91,6 +91,8 @@ The `[fk]` extra installs [forensic-knowledge](https://github.com/AppliedIR/sift
 ## Deployment Architectures
 
 ### Architecture 1: Solo Analyst (Standalone)
+
+> **Deprecated:** wintools-mcp Standalone mode (`setup-windows.ps1 -Standalone`) is deprecated and will be removed in 0.7.0. Join wintools-mcp to the SIFT gateway instead.
 
 One Windows VM with forensic tools, wintools-mcp, and the LLM client all on the same machine.
 
@@ -241,6 +243,8 @@ set VHIR_CASE_DIR=Z:\INC-2026-0001
 When `VHIR_CASE_DIR` is set, wintools-mcp writes audit entries to `audit\wintools-mcp.jsonl` within the case directory. This is the same layout that SIFT MCPs use, creating a unified audit trail.
 
 ### Standalone Mode (Local)
+
+> **Deprecated:** wintools-mcp Standalone mode (`setup-windows.ps1 -Standalone`) is deprecated and will be removed in 0.7.0. Join wintools-mcp to the SIFT gateway instead.
 
 In standalone mode, cases are stored locally:
 
