@@ -24,6 +24,9 @@ logger = logging.getLogger(__name__)
 
 _MAX_CMD_ARG = 10_000
 _MAX_TEXT = 10_000
+# produced_by: audit ids of the steps that made a run's listed inputs
+_MAX_PRODUCED_BY = 256
+_MAX_ID = 256
 
 
 def _validate_str_length(value: str | None, field: str, max_len: int) -> None:
@@ -33,6 +36,24 @@ def _validate_str_length(value: str | None, field: str, max_len: int) -> None:
             raise ValueError(f"{field} exceeds maximum length of {max_len} characters")
         if "\x00" in value:
             raise ValueError(f"{field} contains invalid null byte")
+
+
+def _produced_by_error(value) -> str:
+    """Why `value` is not a produced_by (a list of audit ids), or ""."""
+    if value is None:
+        return ""
+    if not isinstance(value, list):
+        return f"produced_by must be a list of audit ids, not {type(value).__name__}"
+    if len(value) > _MAX_PRODUCED_BY:
+        return f"produced_by names {len(value)} ids, more than {_MAX_PRODUCED_BY}"
+    for i, v in enumerate(value):
+        if not isinstance(v, str) or not v:
+            return f"produced_by[{i}] must be a non-empty string"
+        if len(v) > _MAX_ID:
+            return f"produced_by[{i}] exceeds maximum length of {_MAX_ID} characters"
+        if "\x00" in v:
+            return f"produced_by[{i}] contains invalid null byte"
+    return ""
 
 
 _INSTRUCTIONS = """\
@@ -693,6 +714,7 @@ def create_server(config: WintoolsConfig | None = None) -> FastMCP:
         timeout: int = 0,
         save_output: bool = False,
         input_files: list[str] | None = None,
+        produced_by: list[str] | None = None,
     ) -> dict:
         """Execute a catalog-approved forensic tool. Rejects unknown and denylisted binaries.
 
@@ -705,6 +727,9 @@ def create_server(config: WintoolsConfig | None = None) -> FastMCP:
             save_output: Save stdout/stderr to files with SHA-256 hashes.
             input_files: Files this command reads. Server auto-detects
                 as backup for cataloged tools.
+            produced_by: Audit ids of the steps that produced the files in
+                input_files (at most 256, each at most 256 characters).
+                Recorded on each input that is one of those files.
         """
         _validate_str_length(purpose, "purpose", _MAX_TEXT)
         if command:
@@ -747,16 +772,29 @@ def create_server(config: WintoolsConfig | None = None) -> FastMCP:
         binary = Path(command[0]).name if command else ""
         td = get_tool_def(binary)
 
+        params: dict = {"command": command, "purpose": purpose}
+        bad_produced_by = _produced_by_error(produced_by)
+        if produced_by is not None:  # a bad one is logged as text, cut short
+            params["produced_by"] = (
+                repr(produced_by)[:_MAX_ID] if bad_produced_by else produced_by
+            )
+
         def refused(why: str, suggestions: list[str]) -> dict:
             """Nothing runs: the refusal is recorded, and answered loudly."""
             audit.log(
                 tool="run_windows_command",
-                params={"command": command, "purpose": purpose},
+                params=params,
                 result_summary={"error": why},
                 audit_id=audit_id,
                 elapsed_ms=(time.monotonic() - start) * 1000,
             )
             return _utf8({"success": False, "error": why, "suggestions": suggestions})
+
+        if bad_produced_by:
+            return refused(
+                bad_produced_by,
+                ["Pass produced_by as a list of the audit ids that made input_files"],
+            )
 
         # Before any path is looked at: another system's is never touched
         from wintools_mcp.scope import refusal
@@ -877,6 +915,12 @@ def create_server(config: WintoolsConfig | None = None) -> FastMCP:
 
         inputs = [path_record(p, detection_method or "parsed") for p in parsed]
         inputs += [path_record(p, "declared") for p in declared]
+        # What made an input, as the caller says: on each input it listed
+        if produced_by:
+            listed = {_real(where(p)) for p in input_files or []}
+            for record in inputs:
+                if _real(record["path"]) in listed:
+                    record["produced_by"] = list(produced_by)
         # A tool given a copy of its input (generic) gets the companions
         # SQLite reads with it, as they are now: recorded, then copied
         companions = []
@@ -1061,7 +1105,7 @@ def create_server(config: WintoolsConfig | None = None) -> FastMCP:
                 extra["outputs"] = outputs
             logged = audit.log(
                 tool="run_windows_command",
-                params={"command": effective, "purpose": purpose},
+                params={**params, "command": effective},
                 result_summary={
                     "exit_code": exec_result["exit_code"],
                     "output_file": exec_result.get("output_file", ""),
