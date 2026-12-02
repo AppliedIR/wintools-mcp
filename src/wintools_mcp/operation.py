@@ -64,7 +64,10 @@ def folder_record(path: str | Path) -> dict | bool:
     root, members, size, errors = Path(path), [], 0, []
     for top, dirs, names in os.walk(root, onerror=errors.append):
         for n in [*dirs, *names]:
-            st = os.lstat(os.path.join(top, n))
+            try:  # listed, then removed or denied
+                st = os.lstat(os.path.join(top, n))
+            except OSError:
+                return True
             kind = stat.S_ISDIR if n in dirs else stat.S_ISREG
             if not kind(st.st_mode) or getattr(st, "st_reparse_tag", 0):
                 return True
