@@ -263,39 +263,44 @@ function Format-Quoted {
 # The join code never goes on its command line, which process creation events
 # (4688, Sysmon 1) log: it goes in WINTOOLS_SETUP_JOIN_CODE, which the new
 # PowerShell takes out of its environment before the script runs, so the
-# programs it starts don't get it, and which this one removes after it.
+# programs it starts don't get it, and which this one removes after it, on
+# every way out (a terminating error or Ctrl+C too: this PowerShell can be the
+# examiner's own shell, and every program it starts later would inherit it).
 # -RemoveAfter: $Script is a temporary copy, removed once it has run.
 function Start-SetupScript {
     param([string]$Script, [hashtable]$Params, [switch]$RemoveAfter)
-    $codeIn = ""
-    if ($Params.ContainsKey("JoinCode")) {
-        $env:WINTOOLS_SETUP_JOIN_CODE = [string]$Params["JoinCode"]
-        $codeIn = '$p[''JoinCode''] = [string]$env:WINTOOLS_SETUP_JOIN_CODE; ' +
-            'Remove-Item Env:WINTOOLS_SETUP_JOIN_CODE -ErrorAction SilentlyContinue; '
-    }
-    $pairs = foreach ($k in ($Params.Keys | Where-Object { $_ -ne "JoinCode" } | Sort-Object)) {
-        $v = $Params[$k]
-        if ($v -is [System.Management.Automation.SwitchParameter] -or $v -is [bool]) {
-            $text = if ([bool]$v) { '$true' } else { '$false' }
-        } elseif ($v -is [int]) {
-            $text = [string]$v
-        } else {
-            $text = Format-Quoted ([string]$v)
+    try {
+        $codeIn = ""
+        if ($Params.ContainsKey("JoinCode")) {
+            $env:WINTOOLS_SETUP_JOIN_CODE = [string]$Params["JoinCode"]
+            $codeIn = '$p[''JoinCode''] = [string]$env:WINTOOLS_SETUP_JOIN_CODE; ' +
+                'Remove-Item Env:WINTOOLS_SETUP_JOIN_CODE -ErrorAction SilentlyContinue; '
         }
-        (Format-Quoted $k) + " = " + $text
+        $pairs = foreach ($k in ($Params.Keys | Where-Object { $_ -ne "JoinCode" } | Sort-Object)) {
+            $v = $Params[$k]
+            if ($v -is [System.Management.Automation.SwitchParameter] -or $v -is [bool]) {
+                $text = if ([bool]$v) { '$true' } else { '$false' }
+            } elseif ($v -is [int]) {
+                $text = [string]$v
+            } else {
+                $text = Format-Quoted ([string]$v)
+            }
+            (Format-Quoted $k) + " = " + $text
+        }
+        # A script that ends normally after a failed native command exits 0, as a
+        # -File run does; a failure with no exit code (a throw, a parameter the
+        # script doesn't take) exits 1
+        $command = '$env:WINTOOLS_SETUP_RERUN = ''1''; $p = @{ ' + ($pairs -join "; ") + ' }; ' + $codeIn + '& ' +
+            (Format-Quoted $Script) + ' @p; if ($?) { exit 0 } elseif ($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 }'
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+        $exe = if ($PSVersionTable.PSEdition -eq "Core") { "pwsh" } else { "powershell" }
+        if ([Environment]::OSVersion.Platform -eq "Win32NT") { $exe += ".exe" }
+        $ErrorActionPreference = "Continue"
+        & (Join-Path $PSHOME $exe) -NoProfile -ExecutionPolicy ([string](Get-ExecutionPolicy)) -OutputFormat Text -EncodedCommand $encoded
+        $code = $LASTEXITCODE
+    } finally {
+        Remove-Item Env:WINTOOLS_SETUP_JOIN_CODE -ErrorAction SilentlyContinue
     }
-    # A script that ends normally after a failed native command exits 0, as a
-    # -File run does; a failure with no exit code (a throw, a parameter the
-    # script doesn't take) exits 1
-    $command = '$env:WINTOOLS_SETUP_RERUN = ''1''; $p = @{ ' + ($pairs -join "; ") + ' }; ' + $codeIn + '& ' +
-        (Format-Quoted $Script) + ' @p; if ($?) { exit 0 } elseif ($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 }'
-    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
-    $exe = if ($PSVersionTable.PSEdition -eq "Core") { "pwsh" } else { "powershell" }
-    if ([Environment]::OSVersion.Platform -eq "Win32NT") { $exe += ".exe" }
-    $ErrorActionPreference = "Continue"
-    & (Join-Path $PSHOME $exe) -NoProfile -ExecutionPolicy ([string](Get-ExecutionPolicy)) -OutputFormat Text -EncodedCommand $encoded
-    $code = $LASTEXITCODE
-    Remove-Item Env:WINTOOLS_SETUP_JOIN_CODE -ErrorAction SilentlyContinue
     if ($RemoveAfter) { Remove-Item -LiteralPath $Script -Force -ErrorAction SilentlyContinue }
     exit $code
 }
@@ -2719,20 +2724,22 @@ Path(r'$certPath').write_bytes(cert.public_bytes(Encoding.PEM))
         $driveLetter = $pick.Letter
         if (-not $driveLetter) {
             Write-Warn "Drive mapping failed: $($pick.Why). Map the share manually:"
-            Write-Host "  net use <LETTER>: $uncPath /user:$smbUser <password> /persistent:yes"
-            Write-Host "  <password> is smb_password in $wintoolsConfigPath."
+            Write-Host "  net use <LETTER>: $uncPath /user:$smbUser * /persistent:yes"
+            Write-Host "  At its password prompt, give smb_password from $wintoolsConfigPath."
         } else {
             try {
-                # net use is more reliable than New-PSDrive -Persist on PS 5.1
-                $netResult = net use "${driveLetter}:" $uncPath /user:$smbUser $derivedPw /persistent:yes 2>&1
-                if ($LASTEXITCODE -ne 0) { throw $netResult }
+                # Mapped in this PowerShell, never by a program whose command
+                # line holds the password: process creation events (4688,
+                # Sysmon 1) log command lines. net use asks for it (*) instead.
+                $null = New-SmbMapping -LocalPath "${driveLetter}:" -RemotePath $uncPath `
+                    -UserName $smbUser -Password $derivedPw -Persistent $true -ErrorAction Stop
 
                 Write-Ok "Mapped ${driveLetter}: to $uncPath"
                 $smbMapped = $true
             } catch {
                 Write-Warn "Drive mapping failed: $_"
-                Write-Host "  Map manually: net use ${driveLetter}: $uncPath /user:$smbUser <password> /persistent:yes"
-                Write-Host "  <password> is smb_password in $wintoolsConfigPath."
+                Write-Host "  Map manually: net use ${driveLetter}: $uncPath /user:$smbUser * /persistent:yes"
+                Write-Host "  At its password prompt, give smb_password from $wintoolsConfigPath."
             }
         }
     }
