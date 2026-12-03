@@ -5,7 +5,7 @@ get_windows_run; its result is kept in wintools' memory.
   message}; get_windows_run(run_id) gives its reply once done, under the
   run's own audit id. A run done within the wait answers as before. The
   checks before a run count against the same wait; one that never ends
-  fails the run at the run's own time limit.
+  fails the run at the run's own time limit, the run's one audit entry.
 - A done run gives its reply whatever the wait, even one that ends just as
   the wait runs out.
 - A poll after a gateway reconnect still gets the reply. After a wintools
@@ -18,13 +18,14 @@ get_windows_run; its result is kept in wintools' memory.
   pending-hash markers come with the first delivery only.
 - Runs go one at a time: a second is queued, a poll answers at once while
   the first runs, and a run past the queue's limit is refused and never
-  runs.
+  runs: its check is cancelled, and nothing is recorded under its run id.
 - A catalog tool's own time limit (KAPE's 1800 s) is the run's.
 Tools are stand-ins that sleep; values are synthetic.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import threading
 import time
@@ -168,6 +169,35 @@ NEVER_ENDS = {  # tool: (its arguments, with a 1 s time limit; the check that ha
 }
 
 
+def _never_ends(case, monkeypatch, name):
+    """The tool's arguments, with its check hung until the returned release
+    is set; ended is set once the check's thread has ended. Released, the
+    check refuses as run_windows_command's records a refusal."""
+    release, ended = threading.Event(), threading.Event()
+
+    def hang(*a, **k):
+        release.wait(30)
+        raise ValueError("released")
+
+    real = srv._job_run
+
+    def job_run(*a, **k):
+        try:
+            return real(*a, **k)
+        finally:
+            ended.set()
+
+    args, stall = NEVER_ENDS[name]
+    if name == "batch_scan":
+        folder = case / "evidence"
+        folder.mkdir()
+        args = {**args, "directory": str(folder)}
+    monkeypatch.setattr(generic, "find_tool", lambda binary: f"C:/Tools/{binary}")
+    monkeypatch.setattr(srv, "_job_run", job_run)
+    stall(monkeypatch, hang)
+    return args, release, ended
+
+
 @pytest.mark.parametrize("name", NEVER_ENDS)
 def test_a_check_that_never_ends_fails_the_run_at_its_time_limit(
     case,  # noqa: F811
@@ -176,20 +206,10 @@ def test_a_check_that_never_ends_fails_the_run_at_its_time_limit(
 ):
     """A check before the run that never returns (a share that never
     answers) holds the run no longer than the run's own time limit: a poll
-    then shows the run failed, with why and a next step, never queued."""
-    release = threading.Event()
-
-    def hang(*a, **k):
-        release.wait(30)
-        raise Refusal("released", "none")
-
-    args, stall = NEVER_ENDS[name]
-    if name == "batch_scan":
-        folder = case / "evidence"
-        folder.mkdir()
-        args = {**args, "directory": str(folder)}
-    monkeypatch.setattr(generic, "find_tool", lambda binary: f"C:/Tools/{binary}")
-    stall(monkeypatch, hang)
+    then shows the run failed, with why and a next step, never queued. That
+    failure is the run's one audit entry, under its run id: the check's own
+    refusal, once it ends, is not recorded."""
+    args, release, ended = _never_ends(case, monkeypatch, name)
     server = srv.create_server()
     seen = {}
 
@@ -203,15 +223,75 @@ def test_a_check_that_never_ends_fails_the_run_at_its_time_limit(
             release.set()
 
     anyio.run(main)
+    assert ended.wait(5), "the check's thread never ended"
     first, final = seen["first"], seen["final"]
+    run_id = first["run_id"]
     assert first["state"] == "queued", first
     assert seen["took"] < 5, seen  # the limit is 1 s; the check, 30 s
     assert final["success"] is False, final
-    assert set(final) == {"success", "error", "next_step"}, final
+    assert set(final) == {"success", "error", "next_step", "audit_id"}, final
+    assert final["audit_id"] == run_id, final
     assert "1-second time limit" in final["error"], final
     assert final["next_step"].startswith("tell the examiner:"), final
-    assert jobs._jobs[first["run_id"]].state == "failed"
+    assert jobs._jobs[run_id].state == "failed"
     assert jobs.waiting() == 0  # it no longer counts toward the queue's limit
+    recorded = [(e["tool"], e["audit_id"], e["result_summary"]) for e in _entries(case)]
+    assert recorded == [
+        (name, run_id, {"error": final["error"], "next_step": final["next_step"]})
+    ]
+
+
+class _RecordedFutures:
+    """server's asyncio, recording each future ensure_future makes."""
+
+    def __init__(self):
+        self.made = []
+
+    def __getattr__(self, name):
+        return getattr(asyncio, name)
+
+    def ensure_future(self, aw):
+        future = asyncio.ensure_future(aw)
+        self.made.append(future)
+        return future
+
+
+@pytest.mark.parametrize("name", NEVER_ENDS)
+def test_a_call_refused_with_the_queue_full_records_nothing_and_its_check_is_cancelled(
+    case,  # noqa: F811
+    monkeypatch,
+    name,
+):
+    """A call whose check is still going as the wait ends, with the queue
+    full, is refused: that refusal names no run, so nothing is recorded under
+    the run id it was given, even once the check ends; the check's task is
+    cancelled."""
+    args, release, ended = _never_ends(case, monkeypatch, name)
+    monkeypatch.setattr(jobs, "QUEUE_LIMIT", 0)
+    futures = _RecordedFutures()
+    monkeypatch.setattr(srv, "asyncio", futures)
+    server = srv.create_server()
+    seen = {}
+
+    async def main():
+        try:
+            seen["reply"] = _text(await server.call_tool(name, args))
+            await asyncio.sleep(0.1)  # a cancel is done by the next steps
+            seen["cancelled"] = [f.cancelled() for f in futures.made]
+        finally:
+            release.set()
+
+    anyio.run(main)
+    assert ended.wait(5), "the check's thread never ended"
+    assert seen["reply"] == {
+        "success": False,
+        "state": "failed",
+        "error": "0 runs are waiting already: try again once one is done "
+        "(get_windows_run tells when)",
+    }
+    assert seen["cancelled"] == [True]  # the check's task, and only it
+    assert _entries(case) == []  # nothing under a run id no reply named
+    assert jobs._jobs == {}
 
 
 def test_a_short_run_answers_as_before(case, runs):  # noqa: F811
