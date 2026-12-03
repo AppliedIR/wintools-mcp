@@ -7,6 +7,10 @@ running, and get_windows_run(run_id, wait) returns its reply once it's done
 (or running, queued, stopped, failed). Runs go one at a time, as every tool
 does; a call that finds QUEUE_LIMIT runs waiting is refused, its checks
 cancelled, and nothing is recorded under the run id no reply named (Gate).
+A run failed before its reply is ready (its audit entry is being written)
+is out of the queue at once. A cancelled check's thread runs on: check
+threads are counted while they live (check_thread), and a call refuses a
+new run while as many are going as there are worker threads.
 
 Jobs live in this process only. A gateway restart doesn't touch them; a
 wintools restart forgets them, and a poll then answers that wintools has no
@@ -26,6 +30,7 @@ first delivery of a finished reply only, so the gateway hashes them once.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import copy
 import itertools
@@ -42,6 +47,8 @@ QUEUE_LIMIT = 4
 KEEP = 32  # finished jobs kept for polls
 POLL_EVERY = "30 seconds"
 DELIVERED = "pending, recorded at this result's first delivery"
+SHARE_SILENT = "the case share did not answer"
+UNWRITTEN = f"the audit entry could not be written: {SHARE_SILENT}"
 
 
 @dataclass
@@ -97,6 +104,28 @@ class Gate:
 GATE: contextvars.ContextVar[Gate | None] = contextvars.ContextVar(
     "wintools_run_gate", default=None
 )
+
+_live_checks = 0
+_live_lock = threading.Lock()
+
+
+@contextlib.contextmanager
+def check_thread():
+    """Count a run's check thread while it lives, a cancelled call's too:
+    anyio lets a cancelled thread call's token go while its thread runs on."""
+    global _live_checks
+    with _live_lock:
+        _live_checks += 1
+    try:
+        yield
+    finally:
+        with _live_lock:
+            _live_checks -= 1
+
+
+def live_checks() -> int:
+    """Check threads still going."""
+    return _live_checks
 
 
 def clear() -> None:
@@ -158,16 +187,24 @@ def deliver(job_reply: dict, first: bool) -> dict:
 
 
 def running_reply(job: Job) -> dict:
-    return {
-        "state": job.state,
-        "run_id": job.run_id,
-        "op_folder": job.op_folder,
-        "message": (
+    if job.state == "failed":  # its reply is not ready yet
+        message = (
+            f"The {job.tool} run failed; its reply, with why, comes once its "
+            "audit entry is written or can't be. Call get_windows_run(run_id) "
+            f"again in {POLL_EVERY} for it."
+        )
+    else:
+        message = (
             f"The {job.tool} run is {job.state}. Call get_windows_run(run_id) every "
             f"{POLL_EVERY} to follow it, and report its progress to the examiner, "
             "until it is finished, stopped or failed. Its result survives a gateway "
             "restart, but not a wintools restart."
-        ),
+        )
+    return {
+        "state": job.state,
+        "run_id": job.run_id,
+        "op_folder": job.op_folder,
+        "message": message,
     }
 
 
@@ -195,8 +232,10 @@ async def start(
     job = Job(run_id, tool, op_folder)
     _jobs[run_id] = job
 
-    def began() -> None:  # called in the run's thread, as it starts
-        job.state = "running"
+    def began(state: str = "running") -> None:
+        """Called in the run's thread as it starts; or with "failed" on the
+        loop, as the run fails before its reply is ready (out of the queue)."""
+        job.state = state
 
     async def run() -> None:
         try:

@@ -179,10 +179,14 @@ def _pinned_run(fn, args, kwargs, pin):
 
 def _job_run(fn, args, kwargs, pin, run_id: str, began, gate=None):
     """A job's tool body or checks, in a worker thread: the case pinned when
-    it was asked for, the run id as its audit id, and the checks' gate."""
+    it was asked for, the run id as its audit id, and the checks' gate. A
+    checks thread is counted while it lives."""
+    from contextlib import nullcontext
+
     from wintools_mcp.config import pinned_case
 
-    with pinned_case(pin):
+    counted = jobs.check_thread() if gate is not None else nullcontext()
+    with counted, pinned_case(pin):
         token, gated = jobs.RUN_ID.set(run_id), jobs.GATE.set(gate)
         try:
             began()
@@ -274,9 +278,16 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
         ``deadline`` takes the same arguments and gives the run's own time
         limit in seconds: a check still going then (a share that never
         answers) fails the run, so it never stays queued; that failure is
-        the run's one audit entry, with the ``logged`` arguments. A call
-        refused as the queue is full names no run: its check is cancelled,
-        and nothing is recorded under the run id it was given."""
+        the run's one audit entry, with the ``logged`` arguments. The run
+        leaves the queue first; then its entry (the failure, or the refusal
+        the check is recording) gets the same limit, as it is written to
+        the case share that may be what stalled: past it, the reply has no
+        audit_id and says the entry could not be written. A call refused as
+        the queue is full names no run: its check is cancelled, and nothing
+        is recorded under the run id it was given; a check already
+        recording its refusal gets what is left of the wait. While as many
+        checks are still going as there are worker threads, a new run is
+        refused before any starts."""
 
         def register(fn):
             as_any_tool = offload(fn, one_at_a_time)
@@ -295,6 +306,15 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
                 cfg = get_config()
                 if not cfg.case_dir:
                     return await as_any_tool(*args, **kwargs)
+                # checks a call let go of run on: never more than the threads
+                threads = anyio.to_thread.current_default_thread_limiter()
+                if (live := jobs.live_checks()) >= threads.total_tokens:
+                    raise Refusal(
+                        f"{live} checks of earlier runs are still waiting on a "
+                        f"folder or share they read: {jobs.SHARE_SILENT}",
+                        f"tell the examiner: {jobs.SHARE_SILENT}; once it "
+                        f"does, call {fn.__name__} again",
+                    )
                 # on the loop, as the call comes in: the run's case, where its
                 # op folder and state file are
                 asked = time.monotonic()
@@ -331,8 +351,52 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
                         checked.cancel()
                         return full
                     # the check holds the gate: it is recording its refusal,
-                    # which is the call's reply, naming the run
-                    await checked
+                    # which is the call's reply, naming the run; within what
+                    # is left of the wait
+                    left = jobs.WAIT_SECONDS - (time.monotonic() - asked)
+                    await asyncio.wait({checked}, timeout=max(0.0, left))
+                    if checked.done():
+                        checked.result()  # its refusal is raised here
+                    raise Refusal(
+                        f"This {fn.__name__} call's checks refused it, and "
+                        f"{jobs.UNWRITTEN}",
+                        f"tell the examiner: {jobs.SHARE_SILENT}; once it "
+                        f"does, call {fn.__name__} again",
+                        run_id=run_id,
+                    )
+
+                async def recorded(failure: Refusal, bound: float) -> Refusal:
+                    """The run's reply once it has failed, its one entry
+                    written within ``bound`` seconds: the failure's, or the
+                    refusal its check is recording; past that, the failure,
+                    saying its entry could not be written."""
+                    if gate.call_ends():  # written in a thread, off the loop
+                        writer = asyncio.ensure_future(
+                            anyio.to_thread.run_sync(
+                                functools.partial(
+                                    audited,
+                                    failure,
+                                    audit,
+                                    fn.__name__,
+                                    params(args, kwargs),
+                                    audit_id=run_id,
+                                    elapsed_ms=(time.monotonic() - asked) * 1000,
+                                )
+                            )
+                        )
+                        # one written after the reply went is read by none
+                        writer.add_done_callback(
+                            lambda f: f.cancelled() or f.exception()
+                        )
+                    else:  # the check holds the gate: its refusal is the reply
+                        writer = checked
+                    await asyncio.wait({writer}, timeout=max(0.0, bound))
+                    if not writer.done():
+                        return Refusal(
+                            f"{failure}; {jobs.UNWRITTEN}", failure.next_step
+                        )
+                    result = writer.result()  # a check's refusal raises here
+                    return result if isinstance(result, Refusal) else failure
 
                 async def work(began):
                     # a refusal given after the wait is the run's reply; a
@@ -343,32 +407,16 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
                             max(0.0, limit - (time.monotonic() - asked)),
                         )
                     except asyncio.TimeoutError:
-                        if gate.call_ends():  # the run's one entry
-                            failure = Refusal(
-                                f"The checks before this {fn.__name__} run "
-                                f"didn't end within its {limit:g}-second time "
-                                "limit: a folder or share it reads didn't "
-                                "answer",
-                                "tell the examiner: a folder or share this "
-                                "run reads didn't answer; once it does, call "
-                                f"{fn.__name__} again",
-                            )
-                            # written in a thread: the loop never waits on
-                            # the case's share
-                            raise await anyio.to_thread.run_sync(
-                                functools.partial(
-                                    audited,
-                                    failure,
-                                    audit,
-                                    fn.__name__,
-                                    params(args, kwargs),
-                                    audit_id=run_id,
-                                    elapsed_ms=(time.monotonic() - asked) * 1000,
-                                )
-                            ) from None
-                        # the check holds the gate: it is recording its
-                        # refusal, which is the run's reply
-                        await checked
+                        began("failed")  # out of the queue first, no I/O before
+                        failure = Refusal(
+                            f"The checks before this {fn.__name__} run didn't "
+                            f"end within its {limit:g}-second time limit: a "
+                            "folder or share it reads didn't answer",
+                            "tell the examiner: a folder or share this run "
+                            "reads didn't answer; once it does, call "
+                            f"{fn.__name__} again",
+                        )
+                        raise await recorded(failure, limit) from None
                     return await anyio.to_thread.run_sync(
                         functools.partial(
                             _job_run, fn, args, kwargs, pin, run_id, began
