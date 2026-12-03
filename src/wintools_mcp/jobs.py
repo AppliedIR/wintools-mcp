@@ -8,7 +8,8 @@ running, and get_windows_run(run_id, wait) returns its reply once it's done
 does; a call that finds QUEUE_LIMIT runs waiting is refused, its checks
 cancelled, and nothing is recorded under the run id no reply named (Gate);
 a check already recording its refusal then is kept as a failed run, never
-queued, so a poll gives that refusal once written (refused). A run failed
+queued, so a poll gives that refusal once written (refused); the call waits
+RECORD_SECONDS at most for that write. A run failed
 before its reply is ready (its audit entry is being written) is out of the
 queue at once. A cancelled check's thread runs on: checks are counted from
 the call that reserves them until their threads end (CheckSlot), and a call
@@ -46,6 +47,9 @@ logger = logging.getLogger(__name__)
 WAIT_SECONDS = float(os.environ.get("WINTOOLS_WAIT_SECONDS", "60"))
 QUEUE_LIMIT = 4
 KEEP = 32  # finished jobs kept for polls
+# A refusal's audit entry written as the queue is full: a small write, so a
+# fixed bound, whatever the run's limit; a healthy share takes milliseconds
+RECORD_SECONDS = 30.0
 POLL_EVERY = "30 seconds"
 DELIVERED = "pending, recorded at this result's first delivery"
 SHARE_SILENT = "the case share did not answer"

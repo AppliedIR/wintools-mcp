@@ -291,10 +291,10 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
         to report, as each tool's description says. A call refused as
         the queue is full names no run: its check is cancelled, and nothing
         is recorded under the run id it was given; a check already
-        recording its refusal (the reply, naming the run id) gets the run's
-        own limit for that write, so such a call can take the wait plus the
-        limit to answer, and a poll of the run id gives the refusal once it
-        is written. Checks are counted from the call that reserves them,
+        recording its refusal (the reply, naming the run id) gets a fixed
+        bound for that small write (jobs.RECORD_SECONDS), whatever the run's
+        limit, so such a call answers within the wait plus that bound, and a
+        poll of the run id gives the refusal once it is written. Checks are counted from the call that reserves them,
         before their threads start, until those threads end: while as many
         are counted as there are worker threads, a new run is refused before
         any starts, with one line in wintools' own log."""
@@ -379,11 +379,11 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
                         checked.cancel()
                         return full
                     # the check holds the gate: it is recording its refusal,
-                    # which is the call's reply, naming the run. That write
-                    # gets the run's own limit, and a poll of the run id
-                    # gives the refusal once it is written
+                    # which is the call's reply, naming the run. That small
+                    # write gets a fixed bound, not the run's limit, and a
+                    # poll of the run id gives the refusal once it is written
                     jobs.refused(fn.__name__, run_id, op_folder, checked)
-                    await asyncio.wait({checked}, timeout=max(0.0, limit))
+                    await asyncio.wait({checked}, timeout=jobs.RECORD_SECONDS)
                     if checked.done():
                         checked.result()  # its refusal is raised here
                     raise Refusal(
