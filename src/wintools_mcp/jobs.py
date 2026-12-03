@@ -9,11 +9,13 @@ does; a call that finds QUEUE_LIMIT runs waiting is refused, its checks
 cancelled, and nothing is recorded under the run id no reply named (Gate);
 a check already recording its refusal then is kept as a failed run, never
 queued, so a poll gives that refusal once written (refused); the call waits
-RECORD_SECONDS at most for that write. A run failed
+RECORD_SECONDS at most for that write, and a refusal written by then is the
+call's reply, so it counts as delivered (answer_refusal). A run failed
 before its reply is ready (its audit entry is being written) is out of the
-queue at once. A cancelled check's thread runs on: checks are counted from
-the call that reserves them until their threads end (CheckSlot), and a call
-refuses a new run while as many are counted as there are worker threads.
+queue at once; that entry, too, is waited on RECORD_SECONDS at most. A
+cancelled check's thread runs on: checks are counted from the call that
+reserves them until their threads end (CheckSlot), and a call refuses a new
+run while as many are counted as there are worker threads.
 
 Jobs live in this process only. A gateway restart doesn't touch them; a
 wintools restart forgets them, and a poll then answers that wintools has no
@@ -47,8 +49,10 @@ logger = logging.getLogger(__name__)
 WAIT_SECONDS = float(os.environ.get("WINTOOLS_WAIT_SECONDS", "60"))
 QUEUE_LIMIT = 4
 KEEP = 32  # finished jobs kept for polls
-# A refusal's audit entry written as the queue is full: a small write, so a
-# fixed bound, whatever the run's limit; a healthy share takes milliseconds
+# Every audit entry written after a run failed or was refused (a time-limit
+# failure, or a check's refusal as the queue is full): a small write, so a
+# fixed bound, whatever the run's limit, even 0; a healthy share takes
+# milliseconds
 RECORD_SECONDS = 30.0
 POLL_EVERY = "30 seconds"
 DELIVERED = "pending, recorded at this result's first delivery"
@@ -318,6 +322,22 @@ def refused(tool: str, run_id: str, op_folder: str, recording) -> Job:
     _jobs[run_id] = job
     job.task = asyncio.get_running_loop().create_task(_settle(job, recording))
     return job
+
+
+async def answer_refusal(job: Job, recording, seconds: float) -> None:
+    """The call of a refused() job waits up to ``seconds`` for ``recording``
+    to end. Ended, its refusal is the call's reply, so the job counts as
+    delivered: it goes first and never costs an undelivered reply its place
+    (a poll still gives it while it is kept). While this waits the job is
+    never let go."""
+    job.waiters += 1
+    try:
+        await asyncio.wait({recording}, timeout=max(0.0, seconds))
+    finally:
+        job.waiters -= 1
+    if recording.done():
+        job.delivered = True
+    _evict()
 
 
 async def wait(job: Job, seconds: float) -> dict:

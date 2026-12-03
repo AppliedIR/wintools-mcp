@@ -284,20 +284,24 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
         answers) fails the run, so it never stays queued; that failure is
         the run's one audit entry, with the ``logged`` arguments. The run
         leaves the queue first; then its entry (the failure, or the refusal
-        the check is recording) gets the same limit, as it is written to
-        the case share that may be what stalled: past it, the reply has no
-        audit_id and says the entry was not written in time but may still
-        be, under the run id. So the failure can take up to twice the limit
-        to report, as each tool's description says. A call refused as
-        the queue is full names no run: its check is cancelled, and nothing
-        is recorded under the run id it was given; a check already
-        recording its refusal (the reply, naming the run id) gets a fixed
-        bound for that small write (jobs.RECORD_SECONDS), whatever the run's
-        limit, so such a call answers within the wait plus that bound, and a
-        poll of the run id gives the refusal once it is written. Checks are counted from the call that reserves them,
-        before their threads start, until those threads end: while as many
-        are counted as there are worker threads, a new run is refused before
-        any starts, with one line in wintools' own log."""
+        the check is recording) is written to the case share that may be
+        what stalled, and gets a fixed bound for that small write
+        (jobs.RECORD_SECONDS), whatever the run's limit, even 0: past it,
+        the reply has no audit_id and says the entry was not written in
+        time but may still be, under the run id. So the failure can take
+        up to the limit plus that bound to report, as each tool's
+        description says. A call refused as the queue is full names no
+        run: its check is cancelled, and nothing is recorded under the run
+        id it was given; a check already recording its refusal (the reply,
+        naming the run id) gets the same bound, so such a call answers
+        within the wait plus that bound, and a poll of the run id gives the
+        refusal once it is written. A refusal written in time was the
+        call's reply, so its run counts as delivered and never costs an
+        undelivered reply its place among the runs kept. Checks are counted
+        from the call that reserves them, before their threads start, until
+        those threads end: while as many are counted as there are worker
+        threads, a new run is refused before any starts, with one line in
+        wintools' own log."""
 
         def register(fn):
             as_any_tool = offload(fn, one_at_a_time)
@@ -381,9 +385,10 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
                     # the check holds the gate: it is recording its refusal,
                     # which is the call's reply, naming the run. That small
                     # write gets a fixed bound, not the run's limit, and a
-                    # poll of the run id gives the refusal once it is written
-                    jobs.refused(fn.__name__, run_id, op_folder, checked)
-                    await asyncio.wait({checked}, timeout=jobs.RECORD_SECONDS)
+                    # poll of the run id gives the refusal once it is written;
+                    # written in time, it was this call's reply (delivered)
+                    job = jobs.refused(fn.__name__, run_id, op_folder, checked)
+                    await jobs.answer_refusal(job, checked, jobs.RECORD_SECONDS)
                     if checked.done():
                         checked.result()  # its refusal is raised here
                     raise Refusal(
@@ -446,7 +451,9 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
                             "reads didn't answer; once it does, call "
                             f"{fn.__name__} again",
                         )
-                        raise await recorded(failure, limit) from None
+                        # the entry is a small write: a fixed bound, whatever
+                        # the run's limit (even 0)
+                        raise await recorded(failure, jobs.RECORD_SECONDS) from None
                     return await anyio.to_thread.run_sync(
                         functools.partial(
                             _job_run, fn, args, kwargs, pin, run_id, began
@@ -759,7 +766,7 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
             timeout: Total timeout in seconds (default 3600). In a case,
                 checks still going at this limit fail the run; while the
                 case share does not answer, that failure can take up to
-                twice this limit to report.
+                this limit plus 30 seconds to report.
         """
         import fnmatch
         import os
@@ -1224,7 +1231,7 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
             timeout: Override timeout in seconds (0 = default). In a case,
                 checks still going at this limit fail the run; while the
                 case share does not answer, that failure can take up to
-                twice this limit to report.
+                this limit plus 30 seconds to report.
             save_output: Save stdout/stderr to files with SHA-256 hashes.
             input_files: Files this command reads. Server auto-detects
                 as backup for cataloged tools.
