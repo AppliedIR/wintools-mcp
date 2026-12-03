@@ -176,7 +176,9 @@ def _unexpected_reply(case, server, name, args, kind) -> dict:  # noqa: F811
 
 @pytest.mark.parametrize("name", LISTS)
 def test_a_list_or_check_tool_that_raises_answers_with_its_type_only(
-    case, monkeypatch, name  # noqa: F811
+    case,  # noqa: F811
+    monkeypatch,
+    name,
 ):
     fn_name, args = LISTS[name]
 
@@ -190,7 +192,8 @@ def test_a_list_or_check_tool_that_raises_answers_with_its_type_only(
 
 
 def test_a_kape_listing_that_times_out_answers_with_its_type_only(
-    case, monkeypatch  # noqa: F811
+    case,  # noqa: F811
+    monkeypatch,
 ):
     import shutil
     import subprocess
