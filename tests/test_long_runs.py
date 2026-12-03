@@ -10,8 +10,9 @@ get_windows_run; its result is kept in wintools' memory.
   bound (RECORD_SECONDS, 30 s), whatever the run's limit, even 0, and past
   it the reply has no audit_id and says the entry was not written in time
   but may still be, under the run id. A check still recording its refusal
-  holds the run and the call no longer. Each tool's description says the
-  failure can take up to its limit plus that bound to report.
+  holds the run and the call no longer. The limit is checked only once the
+  call's wait ends, so each tool's description says the failure can take up
+  to the longer of its limit and that wait, plus that bound, to report.
 - With the queue full, a check's refusal still being written as the wait
   ends gets the same fixed bound: on a share that answers, the reply is
   that refusal with its audit_id, and a poll of the run id gives it; on a
@@ -747,23 +748,66 @@ def test_checks_still_going_at_the_thread_limit_refuse_new_runs(
 
 LIMIT_PLUS = (
     "In a case, checks still going at this limit fail the run; while the case "
-    "share does not answer, that failure can take up to this limit plus "
-    f"{jobs.RECORD_SECONDS:g} seconds to report."
+    "share does not answer, that failure can take up to the longer of this "
+    "limit and the call's 60-second wait, plus "
+    f"{jobs.RECORD_SECONDS:g} seconds, to report."
 )
 
 
 @pytest.mark.parametrize("name", NEVER_ENDS)
-def test_each_long_tool_says_its_time_limit_failure_can_take_the_limit_plus_the_bound(
+def test_each_long_tool_says_its_failure_can_take_the_limit_or_wait_plus_the_bound(
     case,  # noqa: F811
     name,
 ):
-    """A run failed at its time limit waits up to RECORD_SECONDS more for its
+    """The call waits up to WAIT_SECONDS (60 s) before the run's limit is
+    checked, and a run failed then waits up to RECORD_SECONDS more for its
     audit entry: each tool's description says so, in seconds."""
     server = srv.create_server()
     tools = {t.name: t for t in anyio.run(server.list_tools)}
     said = " ".join(tools[name].description.split())  # as one line
     assert LIMIT_PLUS in said, said
+    assert "this limit plus" not in said, said
     assert "twice" not in said, said
+
+
+@pytest.mark.parametrize("name", NEVER_ENDS)
+def test_a_limit_shorter_than_the_wait_fails_after_the_wait_plus_the_bound(
+    case,  # noqa: F811
+    monkeypatch,
+    name,
+):
+    """The call first waits up to WAIT_SECONDS for the checks; only then is
+    the run's limit checked, and its entry, on a share that doesn't answer,
+    gets RECORD_SECONDS more. With a 1 s limit, a 2 s wait and a 0.5 s bound
+    (60 s and 30 s, scaled), the failure comes after the longer of the limit
+    and the wait, plus the bound: never within the limit plus the bound."""
+    args, release, ended = _never_ends(case, monkeypatch, name, raises=RuntimeError)
+    writes, release_writes = _stalled_writes(monkeypatch)
+    monkeypatch.setattr(jobs, "WAIT_SECONDS", 2.0)
+    monkeypatch.setattr(jobs, "RECORD_SECONDS", 0.5)
+    server = srv.create_server()
+    seen = {}
+
+    async def main():
+        began = time.monotonic()
+        try:
+            seen["run_id"] = _text(await server.call_tool(name, args))["run_id"]
+            job = jobs._jobs[seen["run_id"]]
+            await asyncio.wait_for(job.done.wait(), 5)
+            seen["took"] = time.monotonic() - began
+            seen["final"] = await _poll(server, job.run_id, wait=0)
+        finally:
+            release.set()
+            release_writes.set()
+
+    anyio.run(main)
+    assert ended.wait(5), "the check's thread never ended"
+    limit, run_id = args["timeout"], seen["run_id"]
+    claimed = limit + jobs.RECORD_SECONDS  # the limit plus the bound: 1.5 s
+    bound = max(limit, jobs.WAIT_SECONDS) + jobs.RECORD_SECONDS  # 2.5 s
+    assert claimed + 0.5 < seen["took"] < bound + 1, seen
+    assert seen["final"]["error"] == _time_limit_failure(name, run_id), seen
+    assert writes == [(name, run_id)]  # the run's failure, its write given up
 
 
 def test_a_short_run_answers_as_before(case, runs):  # noqa: F811
