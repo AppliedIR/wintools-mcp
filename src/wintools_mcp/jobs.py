@@ -5,7 +5,8 @@ waits up to WAIT_SECONDS: a run done by then gets its reply as before. A
 longer one answers {state: running, run_id, op_folder, message}, keeps
 running, and get_windows_run(run_id, wait) returns its reply once it's done
 (or running, queued, stopped, failed). Runs go one at a time, as every tool
-does; a call that finds QUEUE_LIMIT runs waiting is refused.
+does; a call that finds QUEUE_LIMIT runs waiting is refused, its checks
+cancelled, and nothing is recorded under the run id no reply named (Gate).
 
 Jobs live in this process only. A gateway restart doesn't touch them; a
 wintools restart forgets them, and a poll then answers that wintools has no
@@ -30,6 +31,7 @@ import copy
 import itertools
 import logging
 import os
+import threading
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -65,6 +67,38 @@ RUN_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
 )
 
 
+class Gate:
+    """Who records under a run id while the run's checks go on: the checks
+    (they record only as they refuse, and that refusal is then the reply),
+    or the call that asked for the run, ending it without them (the queue
+    was full, and no reply names the run; or its time limit came, and that
+    failure is the run's one entry). Whichever asks first holds it. The
+    checks run in a thread and the call on the loop: taken under a lock."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._holder = ""
+
+    def _take(self, who: str) -> bool:
+        with self._lock:
+            self._holder = self._holder or who
+            return self._holder == who
+
+    def checks_record(self) -> bool:
+        """The checks may write their entry under the run id."""
+        return self._take("checks")
+
+    def call_ends(self) -> bool:
+        """The call ends the run; its checks write nothing under its id."""
+        return self._take("call")
+
+
+# The gate of the run whose checks run in this thread (set in that thread)
+GATE: contextvars.ContextVar[Gate | None] = contextvars.ContextVar(
+    "wintools_run_gate", default=None
+)
+
+
 def clear() -> None:
     """Forget every job (tests; a wintools restart does the same)."""
     _jobs.clear()
@@ -85,6 +119,18 @@ def _evict() -> None:
             :extra
         ]:
             del _jobs[job.run_id]
+
+
+def queue_full() -> dict | None:
+    """The reply refusing a run while QUEUE_LIMIT runs wait, else None."""
+    if waiting() < QUEUE_LIMIT:
+        return None
+    return {
+        "success": False,
+        "state": "failed",
+        "error": f"{waiting()} runs are waiting already: try again once one is done "
+        "(get_windows_run tells when)",
+    }
 
 
 def outcome(reply: dict) -> str:
@@ -144,13 +190,8 @@ async def start(
     """Run ``work`` (an async callable giving the reply) as a job, and answer
     within WAIT_SECONDS, or the ``seconds`` left of it: its reply, or that it
     is still running or queued."""
-    if waiting() >= QUEUE_LIMIT:
-        return {
-            "success": False,
-            "state": "failed",
-            "error": f"{waiting()} runs are waiting already: try again once one is done "
-            "(get_windows_run tells when)",
-        }
+    if (full := queue_full()) is not None:
+        return full
     job = Job(run_id, tool, op_folder)
     _jobs[run_id] = job
 

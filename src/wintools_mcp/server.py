@@ -177,18 +177,31 @@ def _pinned_run(fn, args, kwargs, pin):
         return fn(*args, **kwargs)
 
 
-def _job_run(fn, args, kwargs, pin, run_id: str, began):
-    """A job's tool body, in its worker thread: the case pinned when it was
-    asked for, and the run id as its audit id."""
+def _job_run(fn, args, kwargs, pin, run_id: str, began, gate=None):
+    """A job's tool body or checks, in a worker thread: the case pinned when
+    it was asked for, the run id as its audit id, and the checks' gate."""
     from wintools_mcp.config import pinned_case
 
     with pinned_case(pin):
-        token = jobs.RUN_ID.set(run_id)
+        token, gated = jobs.RUN_ID.set(run_id), jobs.GATE.set(gate)
         try:
             began()
             return fn(*args, **kwargs)
         finally:
+            jobs.GATE.reset(gated)
             jobs.RUN_ID.reset(token)
+
+
+class _RunAudit(AuditWriter):
+    """wintools' audit trail: a run's checks write under its run id only
+    while their gate lets them (jobs.Gate), never once the call that asked
+    for the run has ended it without them."""
+
+    def log(self, *args, **kwargs):
+        gate = jobs.GATE.get()
+        if gate is not None and not gate.checks_record():
+            return None
+        return super().log(*args, **kwargs)
 
 
 async def outlast_cancel(func):
@@ -246,9 +259,9 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
     def tool(fn):  # every tool: registered, and offloaded when sync
         return server.tool()(offload(fn, one_at_a_time))
 
-    audit = AuditWriter(mcp_name="wintools-mcp", audit_dir=config.audit_dir or None)
+    audit = _RunAudit(mcp_name="wintools-mcp", audit_dir=config.audit_dir or None)
 
-    def job_tool(check, deadline):
+    def job_tool(check, deadline, logged: tuple[str, ...]):
         """A tool whose runs can be long: in an active case it runs as a job
         (jobs.py), answered within jobs.WAIT_SECONDS and polled after with
         get_windows_run. Without a case it runs as any tool does. ``check``
@@ -260,10 +273,19 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
         id, and the run waits for it; its refusal is then the run's reply.
         ``deadline`` takes the same arguments and gives the run's own time
         limit in seconds: a check still going then (a share that never
-        answers) fails the run, so it never stays queued."""
+        answers) fails the run, so it never stays queued; that failure is
+        the run's one audit entry, with the ``logged`` arguments. A call
+        refused as the queue is full names no run: its check is cancelled,
+        and nothing is recorded under the run id it was given."""
 
         def register(fn):
             as_any_tool = offload(fn, one_at_a_time)
+            signature = inspect.signature(fn)
+
+            def params(args, kwargs) -> dict:
+                bound = signature.bind(*args, **kwargs)
+                bound.apply_defaults()
+                return {k: bound.arguments[k] for k in logged}
 
             @functools.wraps(fn)
             async def run(*args, **kwargs):
@@ -282,10 +304,18 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
                 op_folder = to_share_relative(
                     str(Path(cfg.case_dir) / "extractions" / run_id), cfg.share_root
                 )
+                gate = jobs.Gate()
                 checked = asyncio.ensure_future(
                     anyio.to_thread.run_sync(  # nothing is made or run
                         functools.partial(
-                            _job_run, check, args, kwargs, pin, run_id, lambda: None
+                            _job_run,
+                            check,
+                            args,
+                            kwargs,
+                            pin,
+                            run_id,
+                            lambda: None,
+                            gate,
                         )
                     )
                 )
@@ -295,6 +325,14 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
                 await asyncio.wait({checked}, timeout=jobs.WAIT_SECONDS)
                 if checked.done():
                     checked.result()  # a refusal is the call's reply
+                full = jobs.queue_full()
+                if full is not None:
+                    if gate.call_ends():  # the reply names no run
+                        checked.cancel()
+                        return full
+                    # the check holds the gate: it is recording its refusal,
+                    # which is the call's reply, naming the run
+                    await checked
 
                 async def work(began):
                     # a refusal given after the wait is the run's reply; a
@@ -305,14 +343,32 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
                             max(0.0, limit - (time.monotonic() - asked)),
                         )
                     except asyncio.TimeoutError:
-                        raise Refusal(
-                            f"The checks before this {fn.__name__} run didn't "
-                            f"end within its {limit:g}-second time limit: a "
-                            "folder or share it reads didn't answer",
-                            "tell the examiner: a folder or share this run "
-                            "reads didn't answer; once it does, call "
-                            f"{fn.__name__} again",
-                        ) from None
+                        if gate.call_ends():  # the run's one entry
+                            failure = Refusal(
+                                f"The checks before this {fn.__name__} run "
+                                f"didn't end within its {limit:g}-second time "
+                                "limit: a folder or share it reads didn't "
+                                "answer",
+                                "tell the examiner: a folder or share this "
+                                "run reads didn't answer; once it does, call "
+                                f"{fn.__name__} again",
+                            )
+                            # written in a thread: the loop never waits on
+                            # the case's share
+                            raise await anyio.to_thread.run_sync(
+                                functools.partial(
+                                    audited,
+                                    failure,
+                                    audit,
+                                    fn.__name__,
+                                    params(args, kwargs),
+                                    audit_id=run_id,
+                                    elapsed_ms=(time.monotonic() - asked) * 1000,
+                                )
+                            ) from None
+                        # the check holds the gate: it is recording its
+                        # refusal, which is the run's reply
+                        await checked
                     return await anyio.to_thread.run_sync(
                         functools.partial(
                             _job_run, fn, args, kwargs, pin, run_id, began
@@ -603,7 +659,11 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
         """batch_scan's own time limit: its timeout."""
         return float(timeout)
 
-    @job_tool(scan_checks, scan_deadline)
+    @job_tool(
+        scan_checks,
+        scan_deadline,
+        ("tool", "directory", "filter_pattern", "max_files"),
+    )
     def batch_scan(
         tool: str,
         directory: str,
@@ -1064,7 +1124,7 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
         given = timeout or (td.timeout_seconds if td else 0)
         return float(given or get_config().default_timeout)
 
-    @job_tool(run_checks, run_deadline)
+    @job_tool(run_checks, run_deadline, ("command", "purpose"))
     def run_windows_command(
         command: list[str],
         purpose: str,
