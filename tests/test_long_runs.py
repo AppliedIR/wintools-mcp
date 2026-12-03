@@ -6,6 +6,11 @@ get_windows_run; its result is kept in wintools' memory.
   run's own audit id. A run done within the wait answers as before. The
   checks before a run count against the same wait; one that never ends
   fails the run at the run's own time limit, the run's one audit entry.
+  The failed run leaves the queue at once; its audit write gets the same
+  limit, and past it the reply has no audit_id and says so. A check still
+  recording its refusal holds the run and the call no longer.
+- Checks still going (a call let go of them) are counted: at the worker
+  thread limit a new run is refused, and starts none.
 - A done run gives its reply whatever the wait, even one that ends just as
   the wait runs out.
 - A poll after a gateway reconnect still gets the reply. After a wintools
@@ -38,6 +43,7 @@ from test_batch_scan import _entries, case  # noqa: F401 - fixtures
 
 from wintools_mcp import jobs, operation, security
 from wintools_mcp import server as srv
+from wintools_mcp.audit import AuditWriter
 from wintools_mcp.refusal import Refusal
 from wintools_mcp.tools import generic
 
@@ -169,15 +175,17 @@ NEVER_ENDS = {  # tool: (its arguments, with a 1 s time limit; the check that ha
 }
 
 
-def _never_ends(case_dir, monkeypatch, name):
+def _never_ends(case_dir, monkeypatch, name, raises=ValueError):
     """The tool's arguments, with its check hung until the returned release
     is set; ended is set once the check's thread has ended. Released, the
-    check refuses as run_windows_command's records a refusal."""
+    check raises ``raises``: a ValueError refuses as run_windows_command's
+    records a refusal; a RuntimeError is one no check expects, recorded by
+    preflight."""
     release, ended = threading.Event(), threading.Event()
 
     def hang(*a, **k):
         release.wait(30)
-        raise ValueError("released")
+        raise raises("released")
 
     real = srv._job_run
 
@@ -291,6 +299,221 @@ def test_a_call_refused_with_the_queue_full_records_nothing_and_its_check_is_can
     }
     assert seen["cancelled"] == [True]  # the check's task, and only it
     assert _entries(case) == []  # nothing under a run id no reply named
+    assert jobs._jobs == {}
+
+
+UNWRITTEN = "the audit entry could not be written: the case share did not answer"
+
+
+def _time_limit_failure(name):
+    return (
+        f"The checks before this {name} run didn't end within its 1-second time "
+        f"limit: a folder or share it reads didn't answer; {UNWRITTEN}"
+    )
+
+
+def _stalled_writes(monkeypatch):
+    """The audit writer stalled, as on a case share that doesn't answer: each
+    write is noted (its tool and audit id), then waits for the returned
+    release and saves nothing."""
+    writes, release = [], threading.Event()
+
+    def log(self, *args, **entry):
+        writes.append((entry.get("tool"), entry.get("audit_id")))
+        release.wait(30)
+
+    monkeypatch.setattr(AuditWriter, "log", log)
+    return writes, release
+
+
+async def _failed_in_time(server, name, args):
+    """Call, then note the run at 1.5 s (its time limit is 1 s, and its audit
+    write gets 1 s more): its state, the queue's count, and whether its reply
+    is in; then its reply, once in (within 3 s more)."""
+    seen = {}
+    began = time.monotonic()
+    seen["first"] = _text(await server.call_tool(name, args))
+    job = jobs._jobs[seen["first"]["run_id"]]
+    await asyncio.sleep(1.5 - (time.monotonic() - began))
+    seen["mid"] = (job.state, jobs.waiting(), job.done.is_set())
+    try:
+        await asyncio.wait_for(job.done.wait(), 3)
+    except asyncio.TimeoutError:
+        pass
+    seen["took"] = time.monotonic() - began
+    seen["final"] = await _poll(server, job.run_id, wait=0)
+    return seen
+
+
+@pytest.mark.parametrize("name", NEVER_ENDS)
+def test_a_time_limit_failure_whose_audit_write_stalls_leaves_the_queue_and_says_so(
+    case,  # noqa: F811
+    monkeypatch,
+    name,
+):
+    """At the run's time limit the run is failed and out of the queue at
+    once, before its audit entry is written. That write, to the case share
+    the checks stalled on, gets the same time limit: past it, the reply has
+    no audit_id and says the entry could not be written. The check, once it
+    ends (an error no check expects, recorded by preflight), records nothing
+    under the run id."""
+    args, release, ended = _never_ends(case, monkeypatch, name, raises=RuntimeError)
+    writes, release_writes = _stalled_writes(monkeypatch)
+    server = srv.create_server()
+    seen = {}
+
+    async def main():
+        try:
+            seen.update(await _failed_in_time(server, name, args))
+        finally:
+            release.set()
+            release_writes.set()
+
+    anyio.run(main)
+    assert seen["mid"] == ("failed", 0, False), seen["mid"]
+    assert ended.wait(5), "the check's thread never ended"
+    final = seen["final"]
+    assert set(final) == {"success", "error", "next_step"}, final  # no audit_id
+    assert final["error"] == _time_limit_failure(name), final
+    assert final["next_step"].startswith("tell the examiner:"), final
+    assert seen["took"] < 2.8, seen
+    assert writes == [(name, seen["first"]["run_id"])]  # the run's, not the check's
+
+
+REFUSES_AT_ONCE = {  # the check's own recorded refusal: the write taking the gate
+    "run_windows_command": ValueError,  # run_checks' refused()
+    "batch_scan": RuntimeError,  # preflight's, for an error no check expects
+}
+
+
+def _refusing(case_dir, monkeypatch, name):
+    """The tool's arguments, its check refusing at once and its audit write
+    stalled: the check holds the gate as the wait ends."""
+    args, release, ended = _never_ends(
+        case_dir, monkeypatch, name, raises=REFUSES_AT_ONCE[name]
+    )
+    release.set()
+    writes, release_writes = _stalled_writes(monkeypatch)
+    return args, ended, writes, release_writes
+
+
+@pytest.mark.parametrize("name", NEVER_ENDS)
+def test_a_check_recording_its_refusal_at_the_time_limit_fails_the_run_within_it(
+    case,  # noqa: F811
+    monkeypatch,
+    name,
+):
+    """A check whose refusal is still being recorded as the run's time limit
+    comes (its write stalled on the case share) holds the gate, so the call
+    writes nothing. The run is failed and out of the queue at once, and the
+    check's write gets the same time limit: past it, the reply has no
+    audit_id and says the entry could not be written."""
+    args, ended, writes, release_writes = _refusing(case, monkeypatch, name)
+    server = srv.create_server()
+    seen = {}
+
+    async def main():
+        try:
+            seen.update(await _failed_in_time(server, name, args))
+        finally:
+            release_writes.set()
+
+    anyio.run(main)
+    assert seen["mid"] == ("failed", 0, False), seen["mid"]
+    assert ended.wait(5), "the check's thread never ended"
+    final = seen["final"]
+    assert set(final) == {"success", "error", "next_step"}, final  # no audit_id
+    assert final["error"] == _time_limit_failure(name), final
+    assert seen["took"] < 2.8, seen
+    assert writes == [(name, seen["first"]["run_id"])]  # the check's, the only one
+
+
+@pytest.mark.parametrize("name", NEVER_ENDS)
+def test_a_check_recording_its_refusal_with_the_queue_full_answers_within_the_wait(
+    case,  # noqa: F811
+    monkeypatch,
+    name,
+):
+    """The queue is full and the check is still recording its refusal as the
+    wait ends (its write stalled): the call answers within the wait, naming
+    the run id the entry may yet be recorded under, with no audit_id, and
+    says the entry could not be written."""
+    args, ended, writes, release_writes = _refusing(case, monkeypatch, name)
+    monkeypatch.setattr(jobs, "QUEUE_LIMIT", 0)
+    server = srv.create_server()
+    seen = {}
+
+    async def main():
+        call = asyncio.ensure_future(server.call_tool(name, args))
+        try:
+            done, _ = await asyncio.wait({call}, timeout=2)  # the wait is 0.5 s
+            seen["answered"] = bool(done)
+        finally:
+            release_writes.set()
+        seen["result"] = await call
+
+    anyio.run(main)
+    assert seen["answered"], "the call waited on the stalled write"
+    assert ended.wait(5), "the check's thread never ended"
+    assert len(writes) == 1 and writes[0][0] == name, writes  # the check's
+    result = seen["result"]
+    assert result.isError is True, result
+    assert json.loads(result.content[0].text) == {
+        "error": f"This {name} call's checks refused it, and {UNWRITTEN}",
+        "next_step": "tell the examiner: the case share did not answer; once it "
+        f"does, call {name} again",
+        "run_id": writes[0][1],
+    }
+    assert jobs._jobs == {}
+
+
+def test_checks_still_going_at_the_thread_limit_refuse_new_runs(case, monkeypatch):  # noqa: F811
+    """Checks a call let go (the queue was full) keep their threads while a
+    share stalls. Once as many checks are still going as there are worker
+    threads, a new run is refused, saying the case share did not answer, and
+    starts no check: hung threads never grow without bound."""
+    args, release, _ = _never_ends(case, monkeypatch, "run_windows_command")
+    monkeypatch.setattr(jobs, "QUEUE_LIMIT", 0)
+    hang, started, ended = generic.check_command, [], []
+
+    def counted(*a, **k):
+        started.append(1)
+        try:
+            return hang(*a, **k)
+        finally:
+            ended.append(1)
+
+    monkeypatch.setattr(generic, "check_command", counted)
+    server = srv.create_server()
+    seen = {}
+
+    async def main():
+        anyio.to_thread.current_default_thread_limiter().total_tokens = 2
+        try:
+            seen["let go"] = [
+                _text(await server.call_tool("run_windows_command", args))
+                for _ in range(2)
+            ]
+            seen["third"] = await server.call_tool("run_windows_command", args)
+        finally:
+            release.set()
+
+    anyio.run(main)
+    for _ in range(100):  # the released checks end
+        if len(ended) == len(started):
+            break
+        time.sleep(0.05)
+    assert len(started) == 2, started  # the third call started no check
+    assert all("waiting already" in r["error"] for r in seen["let go"]), seen
+    third = seen["third"]
+    assert getattr(third, "isError", False) is True, third
+    assert json.loads(third.content[0].text) == {
+        "error": "2 checks of earlier runs are still waiting on a folder or "
+        "share they read: the case share did not answer",
+        "next_step": "tell the examiner: the case share did not answer; once it "
+        "does, call run_windows_command again",
+    }
+    assert _entries(case) == []
     assert jobs._jobs == {}
 
 
