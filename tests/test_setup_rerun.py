@@ -200,7 +200,11 @@ LEFT = (
     " $_.Name -ne 'CODE' -and \"$($_.Value)\".Contains($env:CODE) }"
     " | ForEach-Object Name))"
 )
-CODES = {"plain": "ABCD-EFGH", "hostile": "Q'; $(x) `z` ;R"}
+CODES = {  # a quote the old command line doubled, and none
+    "plain": "ABCD-EFGH",
+    "single-quote": "Q'; $(x) `z` ;R",
+    "double-quote": 'Q"; $(x) `z` ;R',
+}
 
 
 def _argv(out: str) -> list[str]:
@@ -229,8 +233,33 @@ def test_the_join_code_never_reaches_the_new_powershells_command_line(tmp_path, 
     if "-EncodedCommand" in argv:
         encoded = argv[argv.index("-EncodedCommand") + 1]
         shown.append(base64.b64decode(encoded).decode("utf-16-le"))
-    assert not [a for a in shown if secret in a], argv
+    quoted = secret.replace("'", "''")  # as a single-quoted string holds it
+    assert not [a for a in shown if secret in a or quoted in a], argv
     assert "HELD []" in out and "LEFT []" in out, out
+
+
+def test_a_re_run_stopped_by_an_error_leaves_no_join_code_here(tmp_path):
+    """A terminating error (or Ctrl+C) while the new PowerShell starts or runs
+    still takes the join code out of this PowerShell's environment, which is
+    the examiner's own shell when they ran .\\setup-windows.ps1 in it."""
+    target = tmp_path / "new.ps1"
+    target.write_text(SHOWS_ARGV, encoding="utf-8")
+    starter = tmp_path / "starter.ps1"
+    starter.write_text(
+        START
+        + "function Join-Path { throw 'stand-in: stopped' }\n"
+        + "Start-SetupScript $env:TARGET @{ NonInteractive = $true;"
+        + " JoinCode = $env:CODE }\n'not reached'\n",
+        encoding="utf-8",
+    )
+    rc, out = _pwsh(
+        "-Command",
+        f"try {{ & '{starter}' }} catch {{ 'STOPPED ' + $_ }}; " + LEFT,
+        env={"TARGET": str(target), "CODE": CODES["plain"]},
+    )
+    assert rc == 0, out
+    assert "STOPPED stand-in: stopped" in out and "not reached" not in out, out
+    assert "LEFT []" in out, out
 
 
 def test_an_empty_join_code_reaches_the_new_script_empty(tmp_path):

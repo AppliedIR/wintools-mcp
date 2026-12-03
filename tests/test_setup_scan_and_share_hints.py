@@ -1,9 +1,11 @@
 """Two install-screen hints. The tool scan's [MISSING] lines are printed once:
-the line after the scan counts them instead of listing them again. When the
-case share can't be mapped, the manual net use line says where its
-<password> is kept (smb_password in config.yaml) and never prints it. The
-installer's own lines run under PowerShell; the scan, the join's password and
-net are stand-ins.
+the line after the scan counts them instead of listing them again. The case
+share is mapped inside the installer's PowerShell (New-SmbMapping), so its
+password is on no process's command line, where 4688 and Sysmon 1 would log
+it. When it can't be mapped, the manual net use line has net ask for the
+password (*), says where it is kept (smb_password in config.yaml) and never
+prints it. The installer's own lines run under PowerShell; the scan, the
+join's password, net and New-SmbMapping are stand-ins.
 """
 
 from __future__ import annotations
@@ -97,8 +99,12 @@ function Get-PreviousShareRoot { param($p) $null }
 function Select-ShareLetter { param($SmbHost, $PreviousShareRoot)
     if ($env:LETTER) { @{ Letter = $env:LETTER } }
     else { @{ Letter = $null; Why = "every letter from S: to Z: is in use" } } }
-function net { $global:LASTEXITCODE = [int]$env:NET_RC
-    if ($env:NET_RC -ne "0") { "System error 53 has occurred." } }
+function net { Add-Content -Path $env:NET_LOG -Value ($args -join " ")
+    $global:LASTEXITCODE = 0 }
+function New-SmbMapping { param($LocalPath, $RemotePath, $UserName, $Password,
+    $Persistent, $ErrorAction)
+    Add-Content -Path $env:MAP_LOG -Value "$LocalPath $RemotePath $UserName $Password $Persistent"
+    if ($env:MAP_FAILS) { throw "The network path was not found." } }
 $joinSucceeded = $true; $joinCodeValue = "ABCD-EFGH"
 $joinData = [pscustomobject]@{ smb_share = "cases"; smb_host = "10.0.1.91"; smb_user = "vhir" }
 $wintoolsConfigPath = "C:\Tools\vhir\wintools-mcp\config.yaml"
@@ -111,37 +117,46 @@ $smbMapped = $false
     + '\n"MAPPED $smbMapped"\n'
 )
 
-WHERE = "  <password> is smb_password in C:\\Tools\\vhir\\wintools-mcp\\config.yaml."
+UNC = "\\\\10.0.1.91\\cases"
+WHERE = (
+    "  At its password prompt, give smb_password from "
+    "C:\\Tools\\vhir\\wintools-mcp\\config.yaml."
+)
+
+
+def _share(tmp_path: Path, letter: str, fails: str = "") -> tuple[int, str, list]:
+    """The mapping step: its exit code and output, and each mapping it made in
+    this PowerShell. What net was asked never holds the password."""
+    maps, nets = tmp_path / "maps.log", tmp_path / "net.log"
+    env = {"PW": PASSWORD, "LETTER": letter, "MAP_FAILS": fails}
+    rc, out = _pwsh(
+        tmp_path, SHARE_BLOCK, {**env, "MAP_LOG": str(maps), "NET_LOG": str(nets)}
+    )
+    assert not nets.exists() or PASSWORD not in nets.read_text(), nets.read_text()
+    return rc, out, maps.read_text().splitlines() if maps.exists() else []
 
 
 @pytest.mark.parametrize(
-    ("letter", "net_rc", "hint"),
+    ("letter", "fails", "hint"),
     [
-        ("", "0", "  net use <LETTER>: \\\\10.0.1.91\\cases /user:vhir <password>"),
-        (
-            "S",
-            "2",
-            "  Map manually: net use S: \\\\10.0.1.91\\cases /user:vhir <password>",
-        ),
+        ("", "", f"  net use <LETTER>: {UNC} /user:vhir * /persistent:yes"),
+        ("S", "1", f"  Map manually: net use S: {UNC} /user:vhir * /persistent:yes"),
     ],
-    ids=["no-free-letter", "net-use-failed"],
+    ids=["no-free-letter", "mapping-failed"],
 )
-def test_the_manual_hint_says_where_the_password_is(tmp_path, letter, net_rc, hint):
-    rc, out = _pwsh(
-        tmp_path, SHARE_BLOCK, {"PW": PASSWORD, "LETTER": letter, "NET_RC": net_rc}
-    )
+def test_the_manual_hint_has_net_ask_for_the_password(tmp_path, letter, fails, hint):
+    rc, out, _ = _share(tmp_path, letter, fails)
     assert rc == 0, out
     lines = out.splitlines()
-    i = next(n for n, x in enumerate(lines) if x.startswith(hint))
+    i = next(n for n, x in enumerate(lines) if x == hint)
     assert lines[i + 1] == WHERE
     assert PASSWORD not in out
     assert "MAPPED False" in out
 
 
-def test_a_mapped_share_prints_no_hint(tmp_path):
-    rc, out = _pwsh(
-        tmp_path, SHARE_BLOCK, {"PW": PASSWORD, "LETTER": "S", "NET_RC": "0"}
-    )
+def test_the_share_is_mapped_in_this_powershell_never_on_a_command_line(tmp_path):
+    rc, out, maps = _share(tmp_path, "S")
     assert rc == 0, out
-    assert "OK Mapped S: to \\\\10.0.1.91\\cases" in out and "MAPPED True" in out
-    assert "<password>" not in out and PASSWORD not in out
+    assert maps == [f"S: {UNC} vhir {PASSWORD} True"], out
+    assert f"OK Mapped S: to {UNC}" in out and "MAPPED True" in out
+    assert "net use" not in out and PASSWORD not in out
