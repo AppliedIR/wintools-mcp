@@ -207,7 +207,7 @@ RAISES = {  # row: (what execute raises, the folder stays, the error starts with
     "unexpected-stays": (  # its type only, and the folder the examiner removes
         PermissionError(13, "Access is denied"),
         True,
-        "wintools-mcp failed unexpectedly on run_windows_command (RuntimeError)",
+        "An unexpected RuntimeError stopped this call",
     ),
     "tool-error-stays": (
         ExecutionError("OS error executing WxTCmd: [WinError 5]"),
@@ -242,9 +242,11 @@ def test_the_work_folder_goes_or_is_named_whatever_the_run_raises(
     assert _inside(seen["cwd"], wtemp) and resp["success"] is False, (seen, resp)
     assert Path(seen["cwd"]).exists() is stays, seen
     assert (seen["cwd"] in err) is stays and err.startswith(start), err
-    if "unexpectedly" in start:  # the folder, never the exception's own text
+    if "unexpected" in start:  # the folder, never the exception's own text
         assert "Access is denied" not in json.dumps(resp), resp
         assert seen["cwd"] in resp["next_step"], resp
+        assert resp["code"] == "internal_error", resp
+        assert resp["error_type"] == "RuntimeError", resp
     if isinstance(exc, ExecutionTimeoutError):
         assert resp.get("stopped") == "timeout", resp
 

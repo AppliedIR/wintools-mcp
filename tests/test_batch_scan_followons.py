@@ -144,7 +144,7 @@ def test_an_error_naming_an_undecodable_file_can_be_sent(case, monkeypatch, erro
         with pytest.raises(Refusal) as raised:
             fn(command=["sigcheck", os.fsdecode(raw)], purpose="check")
         sent = json.loads(refusal_result(raised.value).content[0].text)
-        assert "(RuntimeError)" in sent["error"] and "bad" not in sent["error"]
+        assert sent["error_type"] == "RuntimeError" and "bad" not in sent["error"]
         assert sent["next_step"].startswith("tell the examiner:")
         return
     r = fn(command=["sigcheck", os.fsdecode(raw)], purpose="check")

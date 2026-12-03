@@ -7,6 +7,9 @@ failure is that run's data.
 - A run that started and failed answers as a failed run: an unexpected
   failure names its type only (its text can carry a path) and says to tell
   the examiner; a refusal raised in the run keeps its next step.
+- An unexpected failure has sift-common's text and fields (code
+  internal_error, error_type). A list or check tool, or KAPE's module
+  listing, that fails unexpectedly is refused that way, and recorded.
 - A tool with nothing to say for its arguments (suggest_windows_tools,
   list_kape_targets) refuses with the argument to change, or what to tell
   the examiner.
@@ -25,7 +28,7 @@ from test_run_records import _entries, case  # noqa: F401  (fixture)
 
 from wintools_mcp import jobs
 from wintools_mcp import server as srv
-from wintools_mcp.refusal import Refusal
+from wintools_mcp.refusal import Refusal, unexpected
 from wintools_mcp.tools import discovery
 
 
@@ -68,8 +71,8 @@ def test_a_started_runs_unexpected_failure_is_its_data():
 
     reply, state = _finished(work)
     assert state == "failed" and reply["success"] is False
-    what = "wintools-mcp failed unexpectedly on strings (RuntimeError)"
-    assert reply["error"] == what
+    assert reply["error"] == "An unexpected RuntimeError stopped this call."
+    assert reply["code"] == "internal_error" and reply["error_type"] == "RuntimeError"
     assert "secret-name" not in json.dumps(reply)
     assert reply["next_step"].startswith("tell the examiner:")
 
@@ -106,3 +109,105 @@ def test_kape_targets_are_refused_with_the_listing_to_ask_for():
     with pytest.raises(Refusal) as refused:
         fn(list_type="targets")
     assert refused.value.next_step == 'send list_type "modules"'
+
+
+# --- an unexpected failure, in sift-common's form ----------------------------------
+
+
+SHARED = {  # row: (unexpected()'s keywords, its error)
+    "bare": ({}, "An unexpected RuntimeError stopped this call."),
+    "recorded": (
+        {"audit_id": "a-1"},
+        "An unexpected RuntimeError stopped this call; it's recorded in the "
+        "audit trail (audit_id a-1).",
+    ),
+    "not-saved": (
+        {"audit_id": None},
+        "An unexpected RuntimeError stopped this call; its audit entry may not "
+        "have been saved.",
+    ),
+    "no-case": (
+        {"audit_id": None, "audit_kind": "no_case"},
+        "An unexpected RuntimeError stopped this call; it isn't in the audit trail.",
+    ),
+}
+
+
+@pytest.mark.parametrize("row", SHARED)
+def test_an_unexpected_failure_has_sift_commons_text_and_fields(row):
+    kw, error = SHARED[row]
+    exc = RuntimeError("C:\\case\\secret-name")
+    sent = unexpected("srv", "a_tool", exc, **kw).payload()
+    assert "secret-name" not in json.dumps(sent)
+    assert sent.pop("error") == error
+    assert sent.pop("next_step") == (
+        "tell the examiner: an unexpected RuntimeError stopped a_tool in srv"
+    )
+    assert sent.pop("code") == "internal_error"
+    assert sent.pop("error_type") == "RuntimeError"
+    assert sent == {k: v for k, v in kw.items() if k != "audit_kind"}
+
+
+LISTS = {  # tool: (the discovery function it calls, its arguments)
+    "list_windows_tools": ("list_available_tools", {}),
+    "list_missing_windows_tools": ("list_missing_tools", {}),
+    "check_windows_tools": ("check_tools", {"tool_names": ["strings"]}),
+}
+
+
+def _unexpected_reply(case, server, name, args, kind) -> dict:  # noqa: F811
+    """The flagged reply to a call that failed unexpectedly: sift-common's
+    form, recorded under its audit id, naming the type only."""
+    result = anyio.run(server.call_tool, name, args)
+    assert result.isError is True, result
+    sent = json.loads(result.content[0].text)
+    assert sent["code"] == "internal_error" and sent["error_type"] == kind, sent
+    assert sent["error"] == (
+        f"An unexpected {kind} stopped this call; it's recorded in the audit "
+        f"trail (audit_id {sent['audit_id']})."
+    )
+    assert sent["next_step"] == (
+        f"tell the examiner: an unexpected {kind} stopped {name} in wintools-mcp"
+    )
+    (entry,) = _entries(case)
+    assert entry["audit_id"] == sent["audit_id"] and entry["tool"] == name
+    return sent
+
+
+@pytest.mark.parametrize("name", LISTS)
+def test_a_list_or_check_tool_that_raises_answers_with_its_type_only(
+    case, monkeypatch, name  # noqa: F811
+):
+    fn_name, args = LISTS[name]
+
+    def fails(*a, **k):
+        raise PermissionError(13, "Access is denied", "C:\\Tools\\secret-name")
+
+    monkeypatch.setattr(discovery, fn_name, fails)
+    server = srv.create_server()
+    sent = _unexpected_reply(case, server, name, args, "PermissionError")
+    assert "secret-name" not in json.dumps(sent) and "denied" not in json.dumps(sent)
+
+
+def test_a_kape_listing_that_times_out_answers_with_its_type_only(
+    case, monkeypatch  # noqa: F811
+):
+    import shutil
+    import subprocess
+
+    kape = "C:\\Tools\\secret-name\\kape.exe"
+    real_which, real_run = shutil.which, subprocess.run
+
+    def which(name, *a, **k):
+        return kape if name.startswith("kape") else real_which(name, *a, **k)
+
+    def run(argv, *a, **k):
+        if argv == [kape, "--mlist"]:
+            raise subprocess.TimeoutExpired(argv, 30)
+        return real_run(argv, *a, **k)
+
+    monkeypatch.setattr(shutil, "which", which)
+    monkeypatch.setattr(subprocess, "run", run)
+    server = srv.create_server()
+    sent = _unexpected_reply(case, server, "list_kape_targets", {}, "TimeoutExpired")
+    assert "secret-name" not in json.dumps(sent) and "--mlist" not in json.dumps(sent)
