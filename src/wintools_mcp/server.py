@@ -248,7 +248,7 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
 
     audit = AuditWriter(mcp_name="wintools-mcp", audit_dir=config.audit_dir or None)
 
-    def job_tool(check):
+    def job_tool(check, deadline):
         """A tool whose runs can be long: in an active case it runs as a job
         (jobs.py), answered within jobs.WAIT_SECONDS and polled after with
         get_windows_run. Without a case it runs as any tool does. ``check``
@@ -257,7 +257,10 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
         audit id, so a refusal is the call's reply; the body checks again.
         The check counts against the same wait: one still going when the
         wait ends (a share that stalls) leaves the call answered with the run
-        id, and the run waits for it; its refusal is then the run's reply."""
+        id, and the run waits for it; its refusal is then the run's reply.
+        ``deadline`` takes the same arguments and gives the run's own time
+        limit in seconds: a check still going then (a share that never
+        answers) fails the run, so it never stays queued."""
 
         def register(fn):
             as_any_tool = offload(fn, one_at_a_time)
@@ -273,6 +276,7 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
                 # on the loop, as the call comes in: the run's case, where its
                 # op folder and state file are
                 asked = time.monotonic()
+                limit = deadline(*args, **kwargs)
                 pin = snapshot()
                 run_id = audit._next_audit_id()
                 op_folder = to_share_relative(
@@ -293,7 +297,22 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
                     checked.result()  # a refusal is the call's reply
 
                 async def work(began):
-                    await checked  # a refusal given after the wait: the run's
+                    # a refusal given after the wait is the run's reply; a
+                    # check still going at the run's time limit fails the run
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.shield(checked),
+                            max(0.0, limit - (time.monotonic() - asked)),
+                        )
+                    except asyncio.TimeoutError:
+                        raise Refusal(
+                            f"The checks before this {fn.__name__} run didn't "
+                            f"end within its {limit:g}-second time limit: a "
+                            "folder or share it reads didn't answer",
+                            "tell the examiner: a folder or share this run "
+                            "reads didn't answer; once it does, call "
+                            f"{fn.__name__} again",
+                        ) from None
                     return await anyio.to_thread.run_sync(
                         functools.partial(
                             _job_run, fn, args, kwargs, pin, run_id, began
@@ -531,6 +550,7 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
 
         from wintools_mcp.scope import refusal
         from wintools_mcp.security import validate_input_path
+        from wintools_mcp.tools.generic import check_command
 
         # Another system's folder is never touched, and the tool is checked
         # as each file's run will be
@@ -548,6 +568,19 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
                 f"max_files must be at least 1 (got {max_files})",
                 "send max_files of 1 or more",
             )
+        # The tool, once, as run_windows_command checks it: a bad one is
+        # refused before any file is read, the folder empty or full
+        td = get_tool_def(tool)
+        try:
+            check_command([td.binary if td and td.exec_type != "script" else tool])
+        except (DenylistError, ToolNotInCatalogError) as e:
+            raise Refusal(
+                str(e),
+                "change tool: list_windows_tools lists the tools that run here, "
+                "list_missing_windows_tools the ones not installed",
+            ) from None
+        except (WintoolsError, ValueError) as e:
+            raise Refusal(str(e), "change tool as the error says") from None
         try:
             os.scandir(directory).close()
         except OSError as e:
@@ -560,7 +593,17 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
             "gives the case's folders)",
         )
 
-    @job_tool(scan_checks)
+    def scan_deadline(
+        tool: str,
+        directory: str,
+        filter_pattern: str = "",
+        max_files: int = 500,
+        timeout: int = 3600,
+    ) -> float:
+        """batch_scan's own time limit: its timeout."""
+        return float(timeout)
+
+    @job_tool(scan_checks, scan_deadline)
     def batch_scan(
         tool: str,
         directory: str,
@@ -1006,7 +1049,22 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
             "detection_method": detection_method,
         }
 
-    @job_tool(run_checks)
+    def run_deadline(
+        command: list[str],
+        purpose: str,
+        timeout: int = 0,
+        save_output: bool = False,
+        input_files: list[str] | None = None,
+        produced_by: list[str] | None = None,
+    ) -> float:
+        """run_windows_command's own time limit, as its run gets it: its
+        timeout, else its tool's catalog limit (KAPE: 1800 s), else the
+        default."""
+        td = get_tool_def(command[0]) if command else None
+        given = timeout or (td.timeout_seconds if td else 0)
+        return float(given or get_config().default_timeout)
+
+    @job_tool(run_checks, run_deadline)
     def run_windows_command(
         command: list[str],
         purpose: str,
