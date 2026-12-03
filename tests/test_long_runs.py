@@ -11,9 +11,13 @@ get_windows_run; its result is kept in wintools' memory.
   written in time but may still be, under the run id. A check still
   recording its refusal holds the run and the call no longer. Each tool's
   description says the failure can take up to twice its limit to report.
-- Checks still going (a call let go of them) are counted: at the worker
+- With the queue full, a check's refusal still being written as the wait
+  ends gets the run's own limit: on a share that answers, the reply is that
+  refusal with its audit_id, and a poll of the run id gives it.
+- Checks are counted from the call that reserves them, before their threads
+  start, and while those threads live (a call let go of them): at the worker
   thread limit a new run is refused, starts none, and the refusal is one
-  line in wintools' own log.
+  line in wintools' own log. Calls arriving together never pass the limit.
 - A done run gives its reply whatever the wait, even one that ends just as
   the wait runs out.
 - A poll after a gateway reconnect still gets the reply. After a wintools
@@ -441,15 +445,17 @@ def test_a_check_recording_its_refusal_at_the_time_limit_fails_the_run_within_it
 
 
 @pytest.mark.parametrize("name", NEVER_ENDS)
-def test_a_check_recording_its_refusal_with_the_queue_full_answers_within_the_wait(
+def test_a_check_recording_its_refusal_with_the_queue_full_answers_within_its_limit(
     case,  # noqa: F811
     monkeypatch,
     name,
 ):
     """The queue is full and the check is still recording its refusal as the
-    wait ends (its write stalled): the call answers within the wait, naming
-    the run id the entry may yet be recorded under, with no audit_id, and
-    says the entry was not written in time but may still be."""
+    wait ends (its write stalled): the write gets the run's own limit, then
+    the call answers, naming the run id the entry may yet be recorded under,
+    with no audit_id, and says the entry was not written in time but may
+    still be. A poll of that run id gives the check's refusal once its write
+    ends."""
     args, ended, writes, release_writes = _refusing(case, monkeypatch, name)
     monkeypatch.setattr(jobs, "QUEUE_LIMIT", 0)
     server = srv.create_server()
@@ -458,11 +464,14 @@ def test_a_check_recording_its_refusal_with_the_queue_full_answers_within_the_wa
     async def main():
         call = asyncio.ensure_future(server.call_tool(name, args))
         try:
-            done, _ = await asyncio.wait({call}, timeout=2)  # the wait is 0.5 s
+            # the wait is 0.5 s, then the write gets the run's limit, 1 s
+            done, _ = await asyncio.wait({call}, timeout=2)
             seen["answered"] = bool(done)
         finally:
             release_writes.set()
         seen["result"] = await call
+        if writes:
+            seen["poll"] = await _poll(server, writes[0][1], wait=5)
 
     anyio.run(main)
     assert seen["answered"], "the call waited on the stalled write"
@@ -477,7 +486,102 @@ def test_a_check_recording_its_refusal_with_the_queue_full_answers_within_the_wa
         f"does, call {name} again",
         "run_id": writes[0][1],
     }
-    assert jobs._jobs == {}
+    poll = seen["poll"]  # the check's refusal, its write given up by the stub
+    assert "state" not in poll and poll["success"] is False, poll
+    assert not poll.get("audit_id") and "did not answer" not in poll["error"], poll
+    assert jobs.waiting() == 0
+
+
+def _slow_writes(monkeypatch, seconds):
+    """The audit writer slow but answering, as on a busy case share that is
+    healthy: each write takes ``seconds``, then is saved."""
+    real = AuditWriter.log
+
+    def log(self, *args, **entry):
+        time.sleep(seconds)
+        return real(self, *args, **entry)
+
+    monkeypatch.setattr(AuditWriter, "log", log)
+
+
+@pytest.mark.parametrize("name", NEVER_ENDS)
+def test_a_refusal_written_slowly_with_the_queue_full_gives_its_audit_id(
+    case,  # noqa: F811
+    monkeypatch,
+    name,
+):
+    """The queue is full and the check's refusal is still being written as
+    the wait ends, on a share that answers: the write takes 0.8 s, the wait
+    0.5 s, the run's limit 1 s. The write gets the run's own limit, so the
+    reply is the check's refusal with its audit_id, never that the share did
+    not answer, and get_windows_run gives it under that id."""
+    args, release, _ = _never_ends(
+        case, monkeypatch, name, raises=REFUSES_AT_ONCE[name]
+    )
+    release.set()
+    _slow_writes(monkeypatch, 0.8)
+    monkeypatch.setattr(jobs, "QUEUE_LIMIT", 0)
+    server = srv.create_server()
+    seen = {}
+
+    async def main():
+        seen["result"] = await server.call_tool(name, args)
+        reply = json.loads(seen["result"].content[0].text)
+        if reply.get("audit_id"):
+            seen["poll"] = await _poll(server, reply["audit_id"])
+
+    anyio.run(main)
+    result = seen["result"]
+    assert result.isError is True, result
+    text = result.content[0].text
+    assert "did not answer" not in text, text
+    reply = json.loads(text)
+    assert reply.get("audit_id"), reply
+    assert [e["audit_id"] for e in _entries(case)] == [reply["audit_id"]]
+    assert seen["poll"] == {"success": False, **reply}, seen
+
+
+def test_calls_arriving_together_at_the_thread_limit_never_pass_it(
+    case,  # noqa: F811
+    monkeypatch,
+):
+    """A check counts against the thread limit from the moment its call
+    reserves it, before its thread starts: of three calls arriving together
+    at a limit of 2, two start a check and exactly one is refused."""
+    args, release, _ = _never_ends(case, monkeypatch, "run_windows_command")
+    monkeypatch.setattr(jobs, "QUEUE_LIMIT", 0)
+    hang, started, ended = generic.check_command, [], []
+
+    def counted(*a, **k):
+        started.append(1)
+        try:
+            return hang(*a, **k)
+        finally:
+            ended.append(1)
+
+    monkeypatch.setattr(generic, "check_command", counted)
+    server = srv.create_server()
+    seen = {}
+
+    async def main():
+        anyio.to_thread.current_default_thread_limiter().total_tokens = 2
+        try:
+            seen["replies"] = await asyncio.gather(
+                *(server.call_tool("run_windows_command", args) for _ in range(3))
+            )
+        finally:
+            release.set()
+
+    anyio.run(main)
+    for _ in range(100):  # the released checks end
+        if len(ended) == len(started):
+            break
+        time.sleep(0.05)
+    refused = [r for r in seen["replies"] if getattr(r, "isError", False)]
+    assert len(refused) == 1, seen["replies"]
+    error = json.loads(refused[0].content[0].text)["error"]
+    assert error.startswith("2 checks of earlier runs are still waiting"), error
+    assert len(started) == 2, started
 
 
 def test_checks_still_going_at_the_thread_limit_refuse_new_runs(
