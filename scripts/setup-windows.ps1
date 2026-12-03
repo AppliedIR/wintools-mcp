@@ -260,10 +260,20 @@ function Format-Quoted {
 # (powershell.exe or pwsh.exe from $PSHOME), and exits with its code. The new
 # PowerShell is called as a statement, never assigned, so its output and
 # prompts reach the console; WINTOOLS_SETUP_RERUN is set inside it only.
+# The join code never goes on its command line, which process creation events
+# (4688, Sysmon 1) log: it goes in WINTOOLS_SETUP_JOIN_CODE, which the new
+# PowerShell takes out of its environment before the script runs, so the
+# programs it starts don't get it, and which this one removes after it.
 # -RemoveAfter: $Script is a temporary copy, removed once it has run.
 function Start-SetupScript {
     param([string]$Script, [hashtable]$Params, [switch]$RemoveAfter)
-    $pairs = foreach ($k in ($Params.Keys | Sort-Object)) {
+    $codeIn = ""
+    if ($Params.ContainsKey("JoinCode")) {
+        $env:WINTOOLS_SETUP_JOIN_CODE = [string]$Params["JoinCode"]
+        $codeIn = '$p[''JoinCode''] = [string]$env:WINTOOLS_SETUP_JOIN_CODE; ' +
+            'Remove-Item Env:WINTOOLS_SETUP_JOIN_CODE -ErrorAction SilentlyContinue; '
+    }
+    $pairs = foreach ($k in ($Params.Keys | Where-Object { $_ -ne "JoinCode" } | Sort-Object)) {
         $v = $Params[$k]
         if ($v -is [System.Management.Automation.SwitchParameter] -or $v -is [bool]) {
             $text = if ([bool]$v) { '$true' } else { '$false' }
@@ -277,7 +287,7 @@ function Start-SetupScript {
     # A script that ends normally after a failed native command exits 0, as a
     # -File run does; a failure with no exit code (a throw, a parameter the
     # script doesn't take) exits 1
-    $command = '$env:WINTOOLS_SETUP_RERUN = ''1''; $p = @{ ' + ($pairs -join "; ") + ' }; & ' +
+    $command = '$env:WINTOOLS_SETUP_RERUN = ''1''; $p = @{ ' + ($pairs -join "; ") + ' }; ' + $codeIn + '& ' +
         (Format-Quoted $Script) + ' @p; if ($?) { exit 0 } elseif ($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 }'
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
     $exe = if ($PSVersionTable.PSEdition -eq "Core") { "pwsh" } else { "powershell" }
@@ -285,6 +295,7 @@ function Start-SetupScript {
     $ErrorActionPreference = "Continue"
     & (Join-Path $PSHOME $exe) -NoProfile -ExecutionPolicy ([string](Get-ExecutionPolicy)) -OutputFormat Text -EncodedCommand $encoded
     $code = $LASTEXITCODE
+    Remove-Item Env:WINTOOLS_SETUP_JOIN_CODE -ErrorAction SilentlyContinue
     if ($RemoveAfter) { Remove-Item -LiteralPath $Script -Force -ErrorAction SilentlyContinue }
     exit $code
 }
