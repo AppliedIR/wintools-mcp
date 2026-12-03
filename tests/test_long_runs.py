@@ -169,7 +169,7 @@ NEVER_ENDS = {  # tool: (its arguments, with a 1 s time limit; the check that ha
 }
 
 
-def _never_ends(case, monkeypatch, name):
+def _never_ends(case_dir, monkeypatch, name):
     """The tool's arguments, with its check hung until the returned release
     is set; ended is set once the check's thread has ended. Released, the
     check refuses as run_windows_command's records a refusal."""
@@ -189,7 +189,7 @@ def _never_ends(case, monkeypatch, name):
 
     args, stall = NEVER_ENDS[name]
     if name == "batch_scan":
-        folder = case / "evidence"
+        folder = case_dir / "evidence"
         folder.mkdir()
         args = {**args, "directory": str(folder)}
     monkeypatch.setattr(generic, "find_tool", lambda binary: f"C:/Tools/{binary}")
