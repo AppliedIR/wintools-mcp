@@ -11,7 +11,8 @@ failure is that run's data.
   internal_error, error_type). A list or check tool, or KAPE's module
   listing, that fails unexpectedly is refused that way, and recorded; with
   no case active it is refused the same way, with no audit id, and nothing
-  is written.
+  is written. So is a run whose checks raise unexpectedly (a folder or path
+  it can't read, the tool's lookup): in a case before its job starts.
 - A tool with nothing to say for its arguments (suggest_windows_tools,
   list_kape_targets) refuses with the argument to change, or what to tell
   the examiner.
@@ -23,6 +24,7 @@ Values are synthetic.
 from __future__ import annotations
 
 import json
+import pathlib
 import shutil
 import subprocess
 
@@ -30,10 +32,10 @@ import anyio
 import pytest
 from test_run_records import _entries, case  # noqa: F401  (fixture)
 
-from wintools_mcp import jobs
+from wintools_mcp import jobs, security
 from wintools_mcp import server as srv
 from wintools_mcp.refusal import Refusal, unexpected
-from wintools_mcp.tools import discovery
+from wintools_mcp.tools import discovery, generic
 
 
 @pytest.fixture(autouse=True)
@@ -226,6 +228,70 @@ def test_a_kape_listing_that_fails_answers_with_its_type_only(
     sent = _unexpected_reply(case, server, "list_kape_targets", {}, kind)
     assert "secret-name" not in json.dumps(sent) and "--mlist" not in json.dumps(sent)
     assert "denied" not in json.dumps(sent)
+
+
+def _denied(*a, **k):
+    raise OSError(5, "Access is denied", "C:\\case\\secret-name")
+
+
+def _exists_denied(monkeypatch):
+    """Path.exists raises for the listed input only."""
+    real = pathlib.Path.exists
+
+    def exists(self, *a, **k):
+        if self.name == "probe.bin":
+            _denied()
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(pathlib.Path, "exists", exists)
+
+
+RUN = "run_windows_command"
+CHECK_RAISES = {  # row: (the tool, its arguments, what makes its check raise)
+    "tool-lookup": (
+        RUN,
+        {"command": ["strings", "-a"], "purpose": "row"},
+        lambda mp: mp.setattr(generic, "check_command", _denied),
+    ),
+    "run-folder": (
+        RUN,
+        {"command": ["strings", "-a"], "purpose": "row"},
+        lambda mp: mp.setattr(generic, "free_folder", _denied),
+    ),
+    "relative-path": (
+        RUN,
+        {"command": ["strings", "x.bin"], "purpose": "row"},
+        lambda mp: mp.setattr(srv, "_seen", _denied),
+    ),
+    "listed-input": (
+        RUN,
+        {"command": ["strings", "-a"], "purpose": "row", "input_files": ["probe.bin"]},
+        _exists_denied,
+    ),
+    "scan-directory": (
+        "batch_scan",
+        {"tool": "strings"},
+        lambda mp: mp.setattr(security, "validate_input_path", _denied),
+    ),
+}
+
+
+@pytest.mark.parametrize("row", CHECK_RAISES)
+def test_a_check_that_raises_answers_with_its_type_only_and_starts_no_run(
+    case,  # noqa: F811
+    monkeypatch,
+    row,
+):
+    """A check before the run that fails unexpectedly is refused in
+    sift-common's form, recorded under the run's audit id; no run starts."""
+    name, args, raises = CHECK_RAISES[row]
+    if name == "batch_scan":
+        args = {**args, "directory": str(case / "evidence")}
+    raises(monkeypatch)
+    server = srv.create_server()
+    sent = _unexpected_reply(case, server, name, args, "OSError")
+    assert "secret-name" not in json.dumps(sent) and "denied" not in json.dumps(sent)
+    assert jobs._jobs == {}  # answered before the job started
 
 
 def test_without_a_case_a_failing_tool_says_so_and_writes_no_entry(

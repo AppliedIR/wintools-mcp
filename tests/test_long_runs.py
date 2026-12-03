@@ -3,7 +3,8 @@ get_windows_run; its result is kept in wintools' memory.
 
 - A run longer than the wait answers {state: running, run_id, op_folder,
   message}; get_windows_run(run_id) gives its reply once done, under the
-  run's own audit id. A run done within the wait answers as before.
+  run's own audit id. A run done within the wait answers as before. The
+  checks before a run count against the same wait.
 - A done run gives its reply whatever the wait, even one that ends just as
   the wait runs out.
 - A poll after a gateway reconnect still gets the reply. After a wintools
@@ -35,6 +36,7 @@ from test_batch_scan import _entries, case  # noqa: F401 - fixtures
 
 from wintools_mcp import jobs, operation
 from wintools_mcp import server as srv
+from wintools_mcp.refusal import Refusal
 from wintools_mcp.tools import generic
 
 
@@ -113,6 +115,44 @@ def test_a_long_run_answers_running_then_its_reply(case, runs):  # noqa: F811
     assert final["success"] is True and final["audit_id"] == first["run_id"]
     (entry,) = [e for e in _entries(case) if e["tool"] == "run_windows_command"]
     assert entry["audit_id"] == first["run_id"]
+
+
+def test_a_check_that_stalls_never_holds_the_reply(case, monkeypatch):  # noqa: F811
+    """A check before the run that takes longer than the wait (a share that
+    stalls, a slow tool lookup) counts against that same wait: the call
+    answers with the run id, and the check's refusal is that run's reply."""
+    release = threading.Event()
+
+    def stalls(command, op_dir=None):
+        release.wait(3)
+        raise Refusal("the tool lookup stalled", "change command")
+
+    monkeypatch.setattr(generic, "check_command", stalls)
+    server = srv.create_server()
+    seen = {}
+
+    async def main():
+        began = time.monotonic()
+        try:
+            result = await server.call_tool(
+                "run_windows_command", {"command": ["strings", "A"], "purpose": "run"}
+            )
+        finally:
+            seen["took"] = time.monotonic() - began
+            release.set()
+        assert seen["took"] < 2, seen  # the wait is 0.5 s; the check, 3 s
+        seen["first"] = _text(result)
+        seen["final"] = await _done(server, seen["first"]["run_id"])
+
+    anyio.run(main)
+    first = seen["first"]
+    assert first["state"] == "queued" and first["op_folder"].endswith(first["run_id"])
+    assert seen["final"] == {
+        "success": False,
+        "error": "the tool lookup stalled",
+        "next_step": "change command",
+    }
+    assert jobs._jobs[first["run_id"]].state == "failed"
 
 
 def test_a_short_run_answers_as_before(case, runs):  # noqa: F811
