@@ -7,10 +7,13 @@ get_windows_run; its result is kept in wintools' memory.
   checks before a run count against the same wait; one that never ends
   fails the run at the run's own time limit, the run's one audit entry.
   The failed run leaves the queue at once; its audit write gets the same
-  limit, and past it the reply has no audit_id and says so. A check still
-  recording its refusal holds the run and the call no longer.
+  limit, and past it the reply has no audit_id and says the entry was not
+  written in time but may still be, under the run id. A check still
+  recording its refusal holds the run and the call no longer. Each tool's
+  description says the failure can take up to twice its limit to report.
 - Checks still going (a call let go of them) are counted: at the worker
-  thread limit a new run is refused, and starts none.
+  thread limit a new run is refused, starts none, and the refusal is one
+  line in wintools' own log.
 - A done run gives its reply whatever the wait, even one that ends just as
   the wait runs out.
 - A poll after a gateway reconnect still gets the reply. After a wintools
@@ -32,6 +35,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import threading
 import time
 from pathlib import Path
@@ -302,13 +306,19 @@ def test_a_call_refused_with_the_queue_full_records_nothing_and_its_check_is_can
     assert jobs._jobs == {}
 
 
-UNWRITTEN = "the audit entry could not be written: the case share did not answer"
+def _unwritten(run_id):
+    """True whether or not the write given up on lands later."""
+    return (
+        "the audit entry was not written in time (the case share did not "
+        "answer); if the share recovers it may still be written under run_id "
+        f"{run_id}"
+    )
 
 
-def _time_limit_failure(name):
+def _time_limit_failure(name, run_id):
     return (
         f"The checks before this {name} run didn't end within its 1-second time "
-        f"limit: a folder or share it reads didn't answer; {UNWRITTEN}"
+        f"limit: a folder or share it reads didn't answer; {_unwritten(run_id)}"
     )
 
 
@@ -374,7 +384,7 @@ def test_a_time_limit_failure_whose_audit_write_stalls_leaves_the_queue_and_says
     assert ended.wait(5), "the check's thread never ended"
     final = seen["final"]
     assert set(final) == {"success", "error", "next_step"}, final  # no audit_id
-    assert final["error"] == _time_limit_failure(name), final
+    assert final["error"] == _time_limit_failure(name, seen["first"]["run_id"])
     assert final["next_step"].startswith("tell the examiner:"), final
     assert seen["took"] < 2.8, seen
     assert writes == [(name, seen["first"]["run_id"])]  # the run's, not the check's
@@ -423,7 +433,7 @@ def test_a_check_recording_its_refusal_at_the_time_limit_fails_the_run_within_it
     assert ended.wait(5), "the check's thread never ended"
     final = seen["final"]
     assert set(final) == {"success", "error", "next_step"}, final  # no audit_id
-    assert final["error"] == _time_limit_failure(name), final
+    assert final["error"] == _time_limit_failure(name, seen["first"]["run_id"])
     assert seen["took"] < 2.8, seen
     assert writes == [(name, seen["first"]["run_id"])]  # the check's, the only one
 
@@ -459,7 +469,8 @@ def test_a_check_recording_its_refusal_with_the_queue_full_answers_within_the_wa
     result = seen["result"]
     assert result.isError is True, result
     assert json.loads(result.content[0].text) == {
-        "error": f"This {name} call's checks refused it, and {UNWRITTEN}",
+        "error": f"This {name} call's checks refused it, and "
+        f"{_unwritten(writes[0][1])}",
         "next_step": "tell the examiner: the case share did not answer; once it "
         f"does, call {name} again",
         "run_id": writes[0][1],
@@ -467,11 +478,17 @@ def test_a_check_recording_its_refusal_with_the_queue_full_answers_within_the_wa
     assert jobs._jobs == {}
 
 
-def test_checks_still_going_at_the_thread_limit_refuse_new_runs(case, monkeypatch):  # noqa: F811
+def test_checks_still_going_at_the_thread_limit_refuse_new_runs(
+    case,  # noqa: F811
+    monkeypatch,
+    caplog,
+):
     """Checks a call let go (the queue was full) keep their threads while a
     share stalls. Once as many checks are still going as there are worker
     threads, a new run is refused, saying the case share did not answer, and
-    starts no check: hung threads never grow without bound."""
+    starts no check: hung threads never grow without bound. No case entry
+    can be written; the refusal is one line in wintools' own log."""
+    caplog.set_level(logging.WARNING, logger="wintools_mcp")
     args, release, _ = _never_ends(case, monkeypatch, "run_windows_command")
     monkeypatch.setattr(jobs, "QUEUE_LIMIT", 0)
     hang, started, ended = generic.check_command, [], []
@@ -515,6 +532,40 @@ def test_checks_still_going_at_the_thread_limit_refuse_new_runs(case, monkeypatc
     }
     assert _entries(case) == []
     assert jobs._jobs == {}
+    logged = [
+        (r.name, r.levelno, r.getMessage())
+        for r in caplog.records
+        if r.name.startswith("wintools_mcp") and "still waiting" in r.getMessage()
+    ]
+    assert logged == [
+        (
+            "wintools_mcp.server",
+            logging.WARNING,
+            "run_windows_command refused a new run: 2 checks of earlier runs are "
+            "still waiting on a folder or share they read (the worker thread "
+            "limit is 2)",
+        )
+    ]
+
+
+TWICE = (
+    "In a case, checks still going at this limit fail the run; while the case "
+    "share does not answer, that failure can take up to twice this limit to "
+    "report."
+)
+
+
+@pytest.mark.parametrize("name", NEVER_ENDS)
+def test_each_long_tool_says_its_time_limit_failure_can_take_twice_the_limit(
+    case,  # noqa: F811
+    name,
+):
+    """A run failed at its time limit waits up to that limit again for its
+    audit entry: each tool's description says so."""
+    server = srv.create_server()
+    tools = {t.name: t for t in anyio.run(server.list_tools)}
+    said = " ".join(tools[name].description.split())  # as one line
+    assert TWICE in said, said
 
 
 def test_a_short_run_answers_as_before(case, runs):  # noqa: F811
