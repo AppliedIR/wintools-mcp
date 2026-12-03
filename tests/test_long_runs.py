@@ -364,7 +364,8 @@ def test_a_time_limit_failure_whose_audit_write_stalls_leaves_the_queue_and_says
     """At the run's time limit the run is failed and out of the queue at
     once, before its audit entry is written. That write, to the case share
     the checks stalled on, gets the same time limit: past it, the reply has
-    no audit_id and says the entry could not be written. The check, once it
+    no audit_id and says the entry was not written in time but may still be,
+    under the run id. The check, once it
     ends (an error no check expects, recorded by preflight), records nothing
     under the run id."""
     args, release, ended = _never_ends(case, monkeypatch, name, raises=RuntimeError)
@@ -417,7 +418,8 @@ def test_a_check_recording_its_refusal_at_the_time_limit_fails_the_run_within_it
     comes (its write stalled on the case share) holds the gate, so the call
     writes nothing. The run is failed and out of the queue at once, and the
     check's write gets the same time limit: past it, the reply has no
-    audit_id and says the entry could not be written."""
+    audit_id and says the entry was not written in time but may still be,
+    under the run id."""
     args, ended, writes, release_writes = _refusing(case, monkeypatch, name)
     server = srv.create_server()
     seen = {}
@@ -447,7 +449,7 @@ def test_a_check_recording_its_refusal_with_the_queue_full_answers_within_the_wa
     """The queue is full and the check is still recording its refusal as the
     wait ends (its write stalled): the call answers within the wait, naming
     the run id the entry may yet be recorded under, with no audit_id, and
-    says the entry could not be written."""
+    says the entry was not written in time but may still be."""
     args, ended, writes, release_writes = _refusing(case, monkeypatch, name)
     monkeypatch.setattr(jobs, "QUEUE_LIMIT", 0)
     server = srv.create_server()

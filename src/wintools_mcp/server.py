@@ -282,12 +282,14 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
         leaves the queue first; then its entry (the failure, or the refusal
         the check is recording) gets the same limit, as it is written to
         the case share that may be what stalled: past it, the reply has no
-        audit_id and says the entry could not be written. A call refused as
+        audit_id and says the entry was not written in time but may still
+        be, under the run id. So the failure can take up to twice the limit
+        to report, as each tool's description says. A call refused as
         the queue is full names no run: its check is cancelled, and nothing
         is recorded under the run id it was given; a check already
         recording its refusal gets what is left of the wait. While as many
         checks are still going as there are worker threads, a new run is
-        refused before any starts."""
+        refused before any starts, with one line in wintools' own log."""
 
         def register(fn):
             as_any_tool = offload(fn, one_at_a_time)
@@ -309,6 +311,15 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
                 # checks a call let go of run on: never more than the threads
                 threads = anyio.to_thread.current_default_thread_limiter()
                 if (live := jobs.live_checks()) >= threads.total_tokens:
+                    # no case entry can be written: one line in wintools' log
+                    logger.warning(
+                        "%s refused a new run: %d checks of earlier runs are "
+                        "still waiting on a folder or share they read (the "
+                        "worker thread limit is %d)",
+                        fn.__name__,
+                        live,
+                        threads.total_tokens,
+                    )
                     raise Refusal(
                         f"{live} checks of earlier runs are still waiting on a "
                         f"folder or share they read: {jobs.SHARE_SILENT}",
@@ -359,7 +370,7 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
                         checked.result()  # its refusal is raised here
                     raise Refusal(
                         f"This {fn.__name__} call's checks refused it, and "
-                        f"{jobs.UNWRITTEN}",
+                        f"{jobs.unwritten(run_id)}",
                         f"tell the examiner: {jobs.SHARE_SILENT}; once it "
                         f"does, call {fn.__name__} again",
                         run_id=run_id,
@@ -369,7 +380,8 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
                     """The run's reply once it has failed, its one entry
                     written within ``bound`` seconds: the failure's, or the
                     refusal its check is recording; past that, the failure,
-                    saying its entry could not be written."""
+                    saying its entry was not written in time but may still
+                    be, under the run id."""
                     if gate.call_ends():  # written in a thread, off the loop
                         writer = asyncio.ensure_future(
                             anyio.to_thread.run_sync(
@@ -393,7 +405,7 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
                     await asyncio.wait({writer}, timeout=max(0.0, bound))
                     if not writer.done():
                         return Refusal(
-                            f"{failure}; {jobs.UNWRITTEN}", failure.next_step
+                            f"{failure}; {jobs.unwritten(run_id)}", failure.next_step
                         )
                     result = writer.result()  # a check's refusal raises here
                     return result if isinstance(result, Refusal) else failure
@@ -726,7 +738,10 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
             directory: Path to scan
             filter_pattern: File filter (e.g., "*.exe", "*.dll"). Empty = all files.
             max_files: Maximum files to process (default 500, cap 100 for capa)
-            timeout: Total timeout in seconds (default 3600)
+            timeout: Total timeout in seconds (default 3600). In a case,
+                checks still going at this limit fail the run; while the
+                case share does not answer, that failure can take up to
+                twice this limit to report.
         """
         import fnmatch
         import os
@@ -1188,7 +1203,10 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
                 full path (get_share_info's case_dir): a relative path is
                 read from the run's own new folder in extractions.
             purpose: Why this command is being run (audit trail).
-            timeout: Override timeout in seconds (0 = default).
+            timeout: Override timeout in seconds (0 = default). In a case,
+                checks still going at this limit fail the run; while the
+                case share does not answer, that failure can take up to
+                twice this limit to report.
             save_output: Save stdout/stderr to files with SHA-256 hashes.
             input_files: Files this command reads. Server auto-detects
                 as backup for cataloged tools.

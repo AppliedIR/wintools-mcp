@@ -48,7 +48,14 @@ KEEP = 32  # finished jobs kept for polls
 POLL_EVERY = "30 seconds"
 DELIVERED = "pending, recorded at this result's first delivery"
 SHARE_SILENT = "the case share did not answer"
-UNWRITTEN = f"the audit entry could not be written: {SHARE_SILENT}"
+
+
+def unwritten(run_id: str) -> str:
+    """An entry given up on: true whether or not its write lands later."""
+    return (
+        f"the audit entry was not written in time ({SHARE_SILENT}); if the "
+        f"share recovers it may still be written under run_id {run_id}"
+    )
 
 
 @dataclass
