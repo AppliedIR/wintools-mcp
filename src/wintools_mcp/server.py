@@ -27,7 +27,7 @@ from wintools_mcp.refusal import (
     Refusal,
     RefusingFastMCP,
     audited,
-    unexpected,
+    audited_unexpected,
 )
 from wintools_mcp.response import build_response
 
@@ -314,12 +314,21 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
         audit.log(tool="scan_tools", params={}, result_summary=result["summary"])
         return result
 
+    def failed(name: str, params: dict, e: Exception) -> Refusal:
+        """A call that failed unexpectedly: logged with its detail, recorded,
+        and refused by its type only (its text can carry a path)."""
+        logger.error("Unexpected error in %s", name, exc_info=True)
+        return audited_unexpected("wintools-mcp", name, e, audit, params)
+
     @tool
     def list_windows_tools(category: str = "") -> dict:
         """List forensic tools available on this Windows system."""
         from wintools_mcp.tools.discovery import list_available_tools as _list
 
-        tools = _list(category=category or None)
+        try:
+            tools = _list(category=category or None)
+        except Exception as e:
+            raise failed("list_windows_tools", {"category": category}, e) from e
         audit.log(
             tool="list_windows_tools",
             params={"category": category},
@@ -332,7 +341,10 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
         """List Windows tools that are not installed, with installation guidance."""
         from wintools_mcp.tools.discovery import list_missing_tools as _list
 
-        missing = _list()
+        try:
+            missing = _list()
+        except Exception as e:
+            raise failed("list_missing_windows_tools", {}, e) from e
         audit.log(
             tool="list_missing_windows_tools",
             params={},
@@ -345,7 +357,11 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
         """Check which Windows tools are installed and available."""
         from wintools_mcp.tools.discovery import check_tools as _check
 
-        return _check(tool_names=tool_names)
+        try:
+            return _check(tool_names=tool_names)
+        except Exception as e:
+            params = {"tool_names": tool_names}
+            raise failed("check_windows_tools", params, e) from e
 
     @tool
     def get_windows_tool_help(tool_name: str) -> dict:
@@ -420,9 +436,12 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
                 "error": "KAPE not installed. Download from https://www.kroll.com/kape"
             }
 
-        result = subprocess.run(
-            [kape_path, "--mlist"], capture_output=True, text=True, timeout=30
-        )
+        try:
+            result = subprocess.run(
+                [kape_path, "--mlist"], capture_output=True, text=True, timeout=30
+            )
+        except Exception as e:  # a timeout too: its text names KAPE's path
+            raise failed("list_kape_targets", {"list_type": list_type}, e) from e
         lines = result.stdout.strip().splitlines()
 
         # Parse into categories with counts
@@ -1270,10 +1289,11 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
                 e,
                 exc_info=True,
             )
-            raise audited(
-                unexpected("wintools-mcp", "run_windows_command", e),
-                audit,
+            raise audited_unexpected(
+                "wintools-mcp",
                 "run_windows_command",
+                e,
+                audit,
                 {"command": command, "purpose": purpose},
                 audit_id=audit_id,
                 elapsed_ms=(time.monotonic() - start) * 1000,
