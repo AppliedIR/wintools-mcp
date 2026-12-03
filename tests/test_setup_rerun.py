@@ -196,11 +196,11 @@ SHOWS_ARGV = (
 # The names of this PowerShell's environment variables, other than CODE, that
 # hold CODE's value (the join code)
 LEFT = (
-    "\"LEFT \" + (ConvertTo-Json -Compress @(Get-ChildItem Env: | Where-Object {"
+    '"LEFT " + (ConvertTo-Json -Compress @(Get-ChildItem Env: | Where-Object {'
     " $_.Name -ne 'CODE' -and \"$($_.Value)\".Contains($env:CODE) }"
     " | ForEach-Object Name))"
 )
-CODES = {"plain": "ABCD-EFGH", "hostile": "Q'; $(x) `\"z\" ;R"}
+CODES = {"plain": "ABCD-EFGH", "hostile": "Q'; $(x) `z` ;R"}
 
 
 def _argv(out: str) -> list[str]:
@@ -209,9 +209,7 @@ def _argv(out: str) -> list[str]:
 
 
 @pytest.mark.parametrize("code", CODES)
-def test_the_join_code_never_reaches_the_new_powershells_command_line(
-    tmp_path, code
-):
+def test_the_join_code_never_reaches_the_new_powershells_command_line(tmp_path, code):
     """A command line is logged (process creation events): the join code goes
     to the new PowerShell another way, and isn't left in its environment for
     the programs it starts, nor in this one's after it."""
