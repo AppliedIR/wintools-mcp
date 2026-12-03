@@ -1,11 +1,14 @@
 """When a fetch (git or ZIP) or an -Update brings a setup-windows.ps1 other
 than the running one, the run starts the new one in a new PowerShell with
-the same options and exits with its code. The installer's own lines run
-under PowerShell against real local remotes and folders.
+the same options and exits with its code. The join code is one of them, but
+never on the new PowerShell's command line, which process creation events
+log. The installer's own lines run under PowerShell against real local
+remotes and folders.
 """
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import shutil
@@ -176,6 +179,69 @@ def test_a_script_without_a_passed_option_stops_loudly(tmp_path):
     )
     assert rc == 1, out
     assert "A parameter cannot be found" in out and "older ran" not in out
+
+
+# A setup-windows.ps1 an update brings that shows its own command line, and
+# every environment variable holding the join code it was given
+SHOWS_ARGV = (
+    PARAM_BLOCK
+    + '"PARAMS " + (@{ JoinCode = $JoinCode } | ConvertTo-Json -Compress)\n'
+    + '"ARGV " + (ConvertTo-Json -Compress @([Environment]::GetCommandLineArgs()))\n'
+    + "$held = @(Get-ChildItem Env: | Where-Object { $JoinCode -and"
+    + " $_.Name -ne 'CODE' -and \"$($_.Value)\".Contains($JoinCode) }"
+    + " | ForEach-Object Name)\n"
+    + '"HELD " + (ConvertTo-Json -Compress $held)\n'
+    + "exit 7\n"
+)
+# The names of this PowerShell's environment variables, other than CODE, that
+# hold CODE's value (the join code)
+LEFT = (
+    "\"LEFT \" + (ConvertTo-Json -Compress @(Get-ChildItem Env: | Where-Object {"
+    " $_.Name -ne 'CODE' -and \"$($_.Value)\".Contains($env:CODE) }"
+    " | ForEach-Object Name))"
+)
+CODES = {"plain": "ABCD-EFGH", "hostile": "Q'; $(x) `\"z\" ;R"}
+
+
+def _argv(out: str) -> list[str]:
+    line = next(x for x in out.splitlines() if x.startswith("ARGV "))
+    return json.loads(line[len("ARGV ") :])
+
+
+@pytest.mark.parametrize("code", CODES)
+def test_the_join_code_never_reaches_the_new_powershells_command_line(
+    tmp_path, code
+):
+    """A command line is logged (process creation events): the join code goes
+    to the new PowerShell another way, and isn't left in its environment for
+    the programs it starts, nor in this one's after it."""
+    secret = CODES[code]
+    target = tmp_path / "new.ps1"
+    target.write_text(SHOWS_ARGV, encoding="utf-8")
+    starter = _starter(tmp_path, "NonInteractive = $true; JoinCode = $env:CODE")
+    rc, out = _pwsh(
+        "-Command",
+        f"& '{starter}'; " + LEFT,
+        env={"TARGET": str(target), "CODE": secret},
+    )
+    assert rc == 0, out
+    assert _params(out) == {"JoinCode": secret}
+    argv = _argv(out)
+    shown = list(argv)
+    if "-EncodedCommand" in argv:
+        encoded = argv[argv.index("-EncodedCommand") + 1]
+        shown.append(base64.b64decode(encoded).decode("utf-16-le"))
+    assert not [a for a in shown if secret in a], argv
+    assert "HELD []" in out and "LEFT []" in out, out
+
+
+def test_an_empty_join_code_reaches_the_new_script_empty(tmp_path):
+    target = tmp_path / "new.ps1"
+    target.write_text(SHOWS_ARGV, encoding="utf-8")
+    starter = _starter(tmp_path, "NonInteractive = $true; JoinCode = ''")
+    rc, out = _pwsh("-File", str(starter), env={"TARGET": str(target)})
+    assert rc == 7, out
+    assert _params(out) == {"JoinCode": ""}
 
 
 def test_the_variable_is_set_in_the_new_powershell_only(tmp_path):
