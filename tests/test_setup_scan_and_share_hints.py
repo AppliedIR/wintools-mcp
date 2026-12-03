@@ -2,7 +2,8 @@
 the line after the scan counts them instead of listing them again. The case
 share is mapped inside the installer's PowerShell (New-SmbMapping), so its
 password is on no process's command line, where 4688 and Sysmon 1 would log
-it. When it can't be mapped, the manual net use line has net ask for the
+it; a failure it reports without stopping still fails the mapping. When it
+can't be mapped, the manual net use line has net ask for the
 password (*), says where it is kept (smb_password in config.yaml) and never
 prints it. The installer's own lines run under PowerShell; the scan, the
 join's password, net and New-SmbMapping are stand-ins.
@@ -94,6 +95,7 @@ PASSWORD = "Derived-Secret-Value-1"
 
 SHARE_BLOCK = (
     r"""
+if ($env:EAP) { $ErrorActionPreference = $env:EAP }
 function Derive-SMBPassword { param($JoinCode) $env:PW }
 function Get-PreviousShareRoot { param($p) $null }
 function Select-ShareLetter { param($SmbHost, $PreviousShareRoot)
@@ -101,10 +103,11 @@ function Select-ShareLetter { param($SmbHost, $PreviousShareRoot)
     else { @{ Letter = $null; Why = "every letter from S: to Z: is in use" } } }
 function net { Add-Content -Path $env:NET_LOG -Value ($args -join " ")
     $global:LASTEXITCODE = 0 }
-function New-SmbMapping { param($LocalPath, $RemotePath, $UserName, $Password,
-    $Persistent, $ErrorAction)
+function New-SmbMapping { [CmdletBinding()] param($LocalPath, $RemotePath,
+    $UserName, $Password, $Persistent)
     Add-Content -Path $env:MAP_LOG -Value "$LocalPath $RemotePath $UserName $Password $Persistent"
-    if ($env:MAP_FAILS) { throw "The network path was not found." } }
+    if ($env:MAP_FAILS -eq "write-error") { Write-Error "The network path was not found." }
+    elseif ($env:MAP_FAILS) { throw "The network path was not found." } }
 $joinSucceeded = $true; $joinCodeValue = "ABCD-EFGH"
 $joinData = [pscustomobject]@{ smb_share = "cases"; smb_host = "10.0.1.91"; smb_user = "vhir" }
 $wintoolsConfigPath = "C:\Tools\vhir\wintools-mcp\config.yaml"
@@ -124,11 +127,13 @@ WHERE = (
 )
 
 
-def _share(tmp_path: Path, letter: str, fails: str = "") -> tuple[int, str, list]:
+def _share(
+    tmp_path: Path, letter: str, fails: str = "", eap: str = ""
+) -> tuple[int, str, list]:
     """The mapping step: its exit code and output, and each mapping it made in
     this PowerShell. What net was asked never holds the password."""
     maps, nets = tmp_path / "maps.log", tmp_path / "net.log"
-    env = {"PW": PASSWORD, "LETTER": letter, "MAP_FAILS": fails}
+    env = {"PW": PASSWORD, "LETTER": letter, "MAP_FAILS": fails, "EAP": eap}
     rc, out = _pwsh(
         tmp_path, SHARE_BLOCK, {**env, "MAP_LOG": str(maps), "NET_LOG": str(nets)}
     )
@@ -148,10 +153,28 @@ def test_the_manual_hint_has_net_ask_for_the_password(tmp_path, letter, fails, h
     rc, out, _ = _share(tmp_path, letter, fails)
     assert rc == 0, out
     lines = out.splitlines()
-    i = next(n for n, x in enumerate(lines) if x == hint)
-    assert lines[i + 1] == WHERE
+    assert hint in lines, out
+    assert lines[lines.index(hint) + 1] == WHERE, out
     assert PASSWORD not in out
     assert "MAPPED False" in out
+
+
+def test_a_mapping_error_that_does_not_stop_the_call_still_fails_the_mapping(
+    tmp_path,
+):
+    """New-SmbMapping can report its failure without stopping (a
+    non-terminating error). -ErrorAction Stop makes it one the catch sees under
+    any error preference, so the share is never said to be mapped."""
+    rc, out, maps = _share(tmp_path, "S", "write-error", eap="Continue")
+    assert rc == 0, out
+    assert maps == [f"S: {UNC} vhir {PASSWORD} True"], out
+    assert "WARN Drive mapping failed: The network path was not found." in out
+    lines = out.splitlines()
+    hint = f"  Map manually: net use S: {UNC} /user:vhir * /persistent:yes"
+    assert hint in lines, out
+    assert lines[lines.index(hint) + 1] == WHERE, out
+    assert "OK Mapped" not in out and "MAPPED False" in out, out
+    assert PASSWORD not in out
 
 
 def test_the_share_is_mapped_in_this_powershell_never_on_a_command_line(tmp_path):
