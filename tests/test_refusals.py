@@ -9,7 +9,9 @@ failure is that run's data.
   the examiner; a refusal raised in the run keeps its next step.
 - An unexpected failure has sift-common's text and fields (code
   internal_error, error_type). A list or check tool, or KAPE's module
-  listing, that fails unexpectedly is refused that way, and recorded.
+  listing, that fails unexpectedly is refused that way, and recorded; with
+  no case active it is refused the same way, with no audit id, and nothing
+  is written.
 - A tool with nothing to say for its arguments (suggest_windows_tools,
   list_kape_targets) refuses with the argument to change, or what to tell
   the examiner.
@@ -21,6 +23,8 @@ Values are synthetic.
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 
 import anyio
 import pytest
@@ -191,26 +195,63 @@ def test_a_list_or_check_tool_that_raises_answers_with_its_type_only(
     assert "secret-name" not in json.dumps(sent) and "denied" not in json.dumps(sent)
 
 
-def test_a_kape_listing_that_times_out_answers_with_its_type_only(
+KAPE = "C:\\Tools\\secret-name\\kape.exe"
+MLIST_FAILS = {  # how KAPE's module listing fails: what its start raises
+    "timeout": lambda argv: subprocess.TimeoutExpired(argv, 30),
+    "denied": lambda argv: PermissionError(13, "Access is denied", KAPE),
+}
+
+
+@pytest.mark.parametrize("how", MLIST_FAILS)
+def test_a_kape_listing_that_fails_answers_with_its_type_only(
     case,  # noqa: F811
     monkeypatch,
+    how,
 ):
-    import shutil
-    import subprocess
-
-    kape = "C:\\Tools\\secret-name\\kape.exe"
+    exc = MLIST_FAILS[how]([KAPE, "--mlist"])
+    kind = type(exc).__name__
     real_which, real_run = shutil.which, subprocess.run
 
     def which(name, *a, **k):
-        return kape if name.startswith("kape") else real_which(name, *a, **k)
+        return KAPE if name.startswith("kape") else real_which(name, *a, **k)
 
     def run(argv, *a, **k):
-        if argv == [kape, "--mlist"]:
-            raise subprocess.TimeoutExpired(argv, 30)
+        if argv == [KAPE, "--mlist"]:
+            raise exc
         return real_run(argv, *a, **k)
 
     monkeypatch.setattr(shutil, "which", which)
     monkeypatch.setattr(subprocess, "run", run)
     server = srv.create_server()
-    sent = _unexpected_reply(case, server, "list_kape_targets", {}, "TimeoutExpired")
+    sent = _unexpected_reply(case, server, "list_kape_targets", {}, kind)
     assert "secret-name" not in json.dumps(sent) and "--mlist" not in json.dumps(sent)
+    assert "denied" not in json.dumps(sent)
+
+
+def test_without_a_case_a_failing_tool_says_so_and_writes_no_entry(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    for name in ("VHIR_CASE_DIR", "VHIR_SHARE_ROOT", "VHIR_ACTIVE_CASE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("VHIR_AUDIT_DIR", raising=False)
+
+    def fails(*a, **k):
+        raise PermissionError(13, "Access is denied", "C:\\Tools\\secret-name")
+
+    monkeypatch.setattr(discovery, "list_available_tools", fails)
+    server = srv.create_server()
+    result = anyio.run(server.call_tool, "list_windows_tools", {})
+    assert result.isError is True, result
+    sent = json.loads(result.content[0].text)
+    assert sent["code"] == "internal_error" and sent["error_type"] == "PermissionError"
+    assert sent["audit_id"] is None, sent
+    assert sent["error"].startswith("An unexpected PermissionError stopped this call")
+    assert "recorded in the audit trail" not in sent["error"], sent
+    assert sent["next_step"] == (
+        "tell the examiner: an unexpected PermissionError stopped "
+        "list_windows_tools in wintools-mcp"
+    )
+    assert "secret-name" not in json.dumps(sent) and "denied" not in json.dumps(sent)
+    assert list(tmp_path.rglob("*.jsonl")) == []  # no case: no entry anywhere
