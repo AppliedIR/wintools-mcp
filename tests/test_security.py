@@ -46,6 +46,15 @@ class TestSanitizeExtraArgs:
         with pytest.raises(ValueError, match="metacharacter"):
             sanitize_extra_args(["`whoami`"])
 
+    # each chain pattern refused on its own, with no other pattern beside it
+    def test_or_chain_blocked(self):
+        with pytest.raises(ValueError, match="metacharacter"):
+            sanitize_extra_args(["--flag", "value||evil"])
+
+    def test_variable_expansion_blocked(self):
+        with pytest.raises(ValueError, match="metacharacter"):
+            sanitize_extra_args(["${env:USERPROFILE}"])
+
     def test_output_flags_allowed(self):
         """Output flags are NOT blocked — they are legitimate forensic tool flags.
 
