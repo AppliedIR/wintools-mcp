@@ -138,9 +138,12 @@ def unknown_reply(run_id: str) -> dict:
     }
 
 
-async def start(tool: str, run_id: str, op_folder: str, work) -> dict:
+async def start(
+    tool: str, run_id: str, op_folder: str, work, seconds: float | None = None
+) -> dict:
     """Run ``work`` (an async callable giving the reply) as a job, and answer
-    within WAIT_SECONDS: its reply, or that it is still running or queued."""
+    within WAIT_SECONDS, or the ``seconds`` left of it: its reply, or that it
+    is still running or queued."""
     if waiting() >= QUEUE_LIMIT:
         return {
             "success": False,
@@ -172,7 +175,7 @@ async def start(tool: str, run_id: str, op_folder: str, work) -> dict:
         _evict()
 
     job.task = asyncio.get_running_loop().create_task(run())
-    return await wait(job, WAIT_SECONDS)
+    return await wait(job, WAIT_SECONDS if seconds is None else seconds)
 
 
 async def wait(job: Job, seconds: float) -> dict:

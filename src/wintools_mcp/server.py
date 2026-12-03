@@ -254,7 +254,10 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
         get_windows_run. Without a case it runs as any tool does. ``check``
         takes the tool's arguments and raises a Refusal when the call can't
         go ahead: in a case before the job starts, with the run id as its
-        audit id, so a refusal is the call's reply; the body checks again."""
+        audit id, so a refusal is the call's reply; the body checks again.
+        The check counts against the same wait: one still going when the
+        wait ends (a share that stalls) leaves the call answered with the run
+        id, and the run waits for it; its refusal is then the run's reply."""
 
         def register(fn):
             as_any_tool = offload(fn, one_at_a_time)
@@ -269,18 +272,28 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
                     return await as_any_tool(*args, **kwargs)
                 # on the loop, as the call comes in: the run's case, where its
                 # op folder and state file are
+                asked = time.monotonic()
                 pin = snapshot()
                 run_id = audit._next_audit_id()
                 op_folder = to_share_relative(
                     str(Path(cfg.case_dir) / "extractions" / run_id), cfg.share_root
                 )
-                await anyio.to_thread.run_sync(  # nothing is made or run
-                    functools.partial(
-                        _job_run, check, args, kwargs, pin, run_id, lambda: None
+                checked = asyncio.ensure_future(
+                    anyio.to_thread.run_sync(  # nothing is made or run
+                        functools.partial(
+                            _job_run, check, args, kwargs, pin, run_id, lambda: None
+                        )
                     )
                 )
+                # read by the run, or here; one no run reads (the queue was
+                # full) is never reported as lost
+                checked.add_done_callback(lambda f: f.cancelled() or f.exception())
+                await asyncio.wait({checked}, timeout=jobs.WAIT_SECONDS)
+                if checked.done():
+                    checked.result()  # a refusal is the call's reply
 
                 async def work(began):
+                    await checked  # a refusal given after the wait: the run's
                     return await anyio.to_thread.run_sync(
                         functools.partial(
                             _job_run, fn, args, kwargs, pin, run_id, began
@@ -288,7 +301,8 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
                         limiter=run_limiter(one_at_a_time),
                     )
 
-                return await jobs.start(fn.__name__, run_id, op_folder, work)
+                left = jobs.WAIT_SECONDS - (time.monotonic() - asked)
+                return await jobs.start(fn.__name__, run_id, op_folder, work, left)
 
             return server.tool()(run)
 
@@ -319,6 +333,40 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
         and refused by its type only (its text can carry a path)."""
         logger.error("Unexpected error in %s", name, exc_info=True)
         return audited_unexpected("wintools-mcp", name, e, audit, params)
+
+    def preflight(name: str, logged: tuple[str, ...]):
+        """A check before ``name``'s run. Its Refusal is the call's reply; any
+        other exception is refused by its type only (its text can carry a
+        path) and recorded with the ``logged`` arguments, under the run's
+        audit id in a job, so no check fails unstructured."""
+
+        def wrap(check):
+            signature = inspect.signature(check)
+
+            @functools.wraps(check)
+            def checked(*args, **kwargs):
+                try:
+                    return check(*args, **kwargs)
+                except Refusal:
+                    raise
+                except Exception as e:
+                    logger.error("Unexpected error checking %s", name, exc_info=True)
+                    bound = signature.bind(*args, **kwargs)
+                    bound.apply_defaults()
+                    params = {k: bound.arguments[k] for k in logged}
+                    rid = jobs.RUN_ID.get()
+                    raise audited_unexpected(
+                        "wintools-mcp",
+                        name,
+                        e,
+                        audit,
+                        params,
+                        **({"audit_id": rid} if rid else {}),
+                    ) from e
+
+            return checked
+
+        return wrap
 
     @tool
     def list_windows_tools(category: str = "") -> dict:
@@ -469,6 +517,7 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
         }
 
     # --- Batch Execution ---
+    @preflight("batch_scan", ("tool", "directory", "filter_pattern", "max_files"))
     def scan_checks(
         tool: str,
         directory: str,
@@ -761,6 +810,7 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
         return _utf8(response)
 
     # --- Generic Execution ---
+    @preflight("run_windows_command", ("command", "purpose"))
     def run_checks(
         command: list[str],
         purpose: str,
