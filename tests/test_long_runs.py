@@ -12,8 +12,10 @@ get_windows_run; its result is kept in wintools' memory.
   recording its refusal holds the run and the call no longer. Each tool's
   description says the failure can take up to twice its limit to report.
 - With the queue full, a check's refusal still being written as the wait
-  ends gets the run's own limit: on a share that answers, the reply is that
-  refusal with its audit_id, and a poll of the run id gives it.
+  ends gets a fixed bound (a small write), not the run's own limit: on a
+  share that answers, the reply is that refusal with its audit_id, and a
+  poll of the run id gives it; on a stalled share the call answers within
+  the wait plus that bound.
 - Checks are counted from the call that reserves them, before their threads
   start, and while those threads live (a call let go of them): at the worker
   thread limit a new run is refused, starts none, and the refusal is one
@@ -451,20 +453,22 @@ def test_a_check_recording_its_refusal_with_the_queue_full_answers_within_its_li
     name,
 ):
     """The queue is full and the check is still recording its refusal as the
-    wait ends (its write stalled): the write gets the run's own limit, then
-    the call answers, naming the run id the entry may yet be recorded under,
-    with no audit_id, and says the entry was not written in time but may
-    still be. A poll of that run id gives the check's refusal once its write
-    ends."""
+    wait ends (its write stalled): the write gets the fixed bound for a
+    refusal's entry, not the run's own limit, then the call answers, naming
+    the run id the entry may yet be recorded under, with no audit_id, and
+    says the entry was not written in time but may still be. A poll of that
+    run id gives the check's refusal once its write ends."""
     args, ended, writes, release_writes = _refusing(case, monkeypatch, name)
+    args = {**args, "timeout": 5}  # the run's limit: 5 s, past the 2 s waited
     monkeypatch.setattr(jobs, "QUEUE_LIMIT", 0)
+    monkeypatch.setattr(jobs, "RECORD_SECONDS", 0.2, raising=False)
     server = srv.create_server()
     seen = {}
 
     async def main():
         call = asyncio.ensure_future(server.call_tool(name, args))
         try:
-            # the wait is 0.5 s, then the write gets the run's limit, 1 s
+            # the wait is 0.5 s, then the write gets the fixed bound, 0.2 s
             done, _ = await asyncio.wait({call}, timeout=2)
             seen["answered"] = bool(done)
         finally:
@@ -511,15 +515,16 @@ def test_a_refusal_written_slowly_with_the_queue_full_gives_its_audit_id(
     name,
 ):
     """The queue is full and the check's refusal is still being written as
-    the wait ends, on a share that answers: the write takes 0.8 s, the wait
-    0.5 s, the run's limit 1 s. The write gets the run's own limit, so the
-    reply is the check's refusal with its audit_id, never that the share did
-    not answer, and get_windows_run gives it under that id."""
+    the wait ends, on a share that answers: the write takes 2.5 s, the wait
+    0.5 s, the run's limit 1 s. The write gets the fixed bound for a
+    refusal's entry, whatever the run's limit, so the reply is the check's
+    refusal with its audit_id, never that the share did not answer, and
+    get_windows_run gives it under that id."""
     args, release, _ = _never_ends(
         case, monkeypatch, name, raises=REFUSES_AT_ONCE[name]
     )
     release.set()
-    _slow_writes(monkeypatch, 0.8)
+    _slow_writes(monkeypatch, 2.5)
     monkeypatch.setattr(jobs, "QUEUE_LIMIT", 0)
     server = srv.create_server()
     seen = {}
