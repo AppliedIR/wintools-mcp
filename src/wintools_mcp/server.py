@@ -177,23 +177,27 @@ def _pinned_run(fn, args, kwargs, pin):
         return fn(*args, **kwargs)
 
 
-def _job_run(fn, args, kwargs, pin, run_id: str, began, gate=None):
+def _job_run(fn, args, kwargs, pin, run_id: str, began, gate=None, slot=None):
     """A job's tool body or checks, in a worker thread: the case pinned when
     it was asked for, the run id as its audit id, and the checks' gate. A
-    checks thread is counted while it lives."""
-    from contextlib import nullcontext
-
+    checks thread is counted (its ``slot``) until it ends; one whose task
+    ended before it started does nothing, as nobody reads it."""
     from wintools_mcp.config import pinned_case
 
-    counted = jobs.check_thread() if gate is not None else nullcontext()
-    with counted, pinned_case(pin):
-        token, gated = jobs.RUN_ID.set(run_id), jobs.GATE.set(gate)
-        try:
-            began()
-            return fn(*args, **kwargs)
-        finally:
-            jobs.GATE.reset(gated)
-            jobs.RUN_ID.reset(token)
+    if slot is not None and not slot.started():
+        return None
+    try:
+        with pinned_case(pin):
+            token, gated = jobs.RUN_ID.set(run_id), jobs.GATE.set(gate)
+            try:
+                began()
+                return fn(*args, **kwargs)
+            finally:
+                jobs.GATE.reset(gated)
+                jobs.RUN_ID.reset(token)
+    finally:
+        if slot is not None:
+            slot.ended()
 
 
 class _RunAudit(AuditWriter):
@@ -287,9 +291,13 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
         to report, as each tool's description says. A call refused as
         the queue is full names no run: its check is cancelled, and nothing
         is recorded under the run id it was given; a check already
-        recording its refusal gets what is left of the wait. While as many
-        checks are still going as there are worker threads, a new run is
-        refused before any starts, with one line in wintools' own log."""
+        recording its refusal (the reply, naming the run id) gets the run's
+        own limit for that write, so such a call can take the wait plus the
+        limit to answer, and a poll of the run id gives the refusal once it
+        is written. Checks are counted from the call that reserves them,
+        before their threads start, until those threads end: while as many
+        are counted as there are worker threads, a new run is refused before
+        any starts, with one line in wintools' own log."""
 
         def register(fn):
             as_any_tool = offload(fn, one_at_a_time)
@@ -308,9 +316,11 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
                 cfg = get_config()
                 if not cfg.case_dir:
                     return await as_any_tool(*args, **kwargs)
-                # checks a call let go of run on: never more than the threads
+                # checks a call let go of run on: never more than the threads,
+                # each counted from here, before its thread starts
                 threads = anyio.to_thread.current_default_thread_limiter()
-                if (live := jobs.live_checks()) >= threads.total_tokens:
+                slot, live = jobs.reserve_check(threads.total_tokens)
+                if slot is None:
                     # no case entry can be written: one line in wintools' log
                     logger.warning(
                         "%s refused a new run: %d checks of earlier runs are "
@@ -328,28 +338,35 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
                     )
                 # on the loop, as the call comes in: the run's case, where its
                 # op folder and state file are
-                asked = time.monotonic()
-                limit = deadline(*args, **kwargs)
-                pin = snapshot()
-                run_id = audit._next_audit_id()
-                op_folder = to_share_relative(
-                    str(Path(cfg.case_dir) / "extractions" / run_id), cfg.share_root
-                )
-                gate = jobs.Gate()
-                checked = asyncio.ensure_future(
-                    anyio.to_thread.run_sync(  # nothing is made or run
-                        functools.partial(
-                            _job_run,
-                            check,
-                            args,
-                            kwargs,
-                            pin,
-                            run_id,
-                            lambda: None,
-                            gate,
+                try:
+                    asked = time.monotonic()
+                    limit = deadline(*args, **kwargs)
+                    pin = snapshot()
+                    run_id = audit._next_audit_id()
+                    op_folder = to_share_relative(
+                        str(Path(cfg.case_dir) / "extractions" / run_id),
+                        cfg.share_root,
+                    )
+                    gate = jobs.Gate()
+                    checked = asyncio.ensure_future(
+                        anyio.to_thread.run_sync(  # nothing is made or run
+                            functools.partial(
+                                _job_run,
+                                check,
+                                args,
+                                kwargs,
+                                pin,
+                                run_id,
+                                lambda: None,
+                                gate,
+                                slot,
+                            )
                         )
                     )
-                )
+                except BaseException:
+                    slot.task_done()  # no check started: let its slot go
+                    raise
+                checked.add_done_callback(slot.task_done)
                 # read by the run, or here; one no run reads (the queue was
                 # full) is never reported as lost
                 checked.add_done_callback(lambda f: f.cancelled() or f.exception())
@@ -362,10 +379,11 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
                         checked.cancel()
                         return full
                     # the check holds the gate: it is recording its refusal,
-                    # which is the call's reply, naming the run; within what
-                    # is left of the wait
-                    left = jobs.WAIT_SECONDS - (time.monotonic() - asked)
-                    await asyncio.wait({checked}, timeout=max(0.0, left))
+                    # which is the call's reply, naming the run. That write
+                    # gets the run's own limit, and a poll of the run id
+                    # gives the refusal once it is written
+                    jobs.refused(fn.__name__, run_id, op_folder, checked)
+                    await asyncio.wait({checked}, timeout=max(0.0, limit))
                     if checked.done():
                         checked.result()  # its refusal is raised here
                     raise Refusal(

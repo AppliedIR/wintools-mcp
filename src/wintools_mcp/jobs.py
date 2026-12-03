@@ -6,11 +6,13 @@ longer one answers {state: running, run_id, op_folder, message}, keeps
 running, and get_windows_run(run_id, wait) returns its reply once it's done
 (or running, queued, stopped, failed). Runs go one at a time, as every tool
 does; a call that finds QUEUE_LIMIT runs waiting is refused, its checks
-cancelled, and nothing is recorded under the run id no reply named (Gate).
-A run failed before its reply is ready (its audit entry is being written)
-is out of the queue at once. A cancelled check's thread runs on: check
-threads are counted while they live (check_thread), and a call refuses a
-new run while as many are going as there are worker threads.
+cancelled, and nothing is recorded under the run id no reply named (Gate);
+a check already recording its refusal then is kept as a failed run, never
+queued, so a poll gives that refusal once written (refused). A run failed
+before its reply is ready (its audit entry is being written) is out of the
+queue at once. A cancelled check's thread runs on: checks are counted from
+the call that reserves them until their threads end (CheckSlot), and a call
+refuses a new run while as many are counted as there are worker threads.
 
 Jobs live in this process only. A gateway restart doesn't touch them; a
 wintools restart forgets them, and a poll then answers that wintools has no
@@ -30,7 +32,6 @@ first delivery of a finished reply only, so the gateway hashes them once.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import contextvars
 import copy
 import itertools
@@ -116,22 +117,59 @@ _live_checks = 0
 _live_lock = threading.Lock()
 
 
-@contextlib.contextmanager
-def check_thread():
-    """Count a run's check thread while it lives, a cancelled call's too:
-    anyio lets a cancelled thread call's token go while its thread runs on."""
-    global _live_checks
-    with _live_lock:
-        _live_checks += 1
-    try:
-        yield
-    finally:
+class CheckSlot:
+    """A run's check, counted from its call's reservation (reserve_check),
+    before its thread starts, so calls arriving together never pass the cap;
+    then while its thread lives, a cancelled call's too: anyio lets a
+    cancelled thread call's token go while its thread runs on. A check whose
+    task ends before its thread starts is let go then, and its thread, if it
+    starts after all, does nothing."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._state = "reserved"  # reserved, running, ended
+
+    def _end(self, was: str) -> None:
+        global _live_checks
+        with self._lock:
+            if self._state != was:
+                return
+            self._state = "ended"
         with _live_lock:
             _live_checks -= 1
 
+    def started(self) -> bool:
+        """In the check's thread as it starts: False if its task ended first
+        (nobody reads it, and it is no longer counted)."""
+        with self._lock:
+            if self._state != "reserved":
+                return False
+            self._state = "running"
+            return True
+
+    def ended(self) -> None:
+        """In the check's thread as it ends."""
+        self._end("running")
+
+    def task_done(self, _task: Any = None) -> None:
+        """On the loop as the check's task ends: lets go of a check whose
+        thread never started."""
+        self._end("reserved")
+
+
+def reserve_check(cap: int) -> tuple[CheckSlot | None, int]:
+    """A slot for a new run's check, and the checks counted with it; no slot
+    while ``cap`` are counted already, and the checks counted."""
+    global _live_checks
+    with _live_lock:
+        if _live_checks >= cap:
+            return None, _live_checks
+        _live_checks += 1
+        return CheckSlot(), _live_checks
+
 
 def live_checks() -> int:
-    """Check threads still going."""
+    """Checks reserved or still going."""
     return _live_checks
 
 
@@ -244,25 +282,38 @@ async def start(
         loop, as the run fails before its reply is ready (out of the queue)."""
         job.state = state
 
-    async def run() -> None:
-        try:
-            reply = await work(began)
-        except Exception as e:  # noqa: BLE001 - the run failed: its reply says so
-            from wintools_mcp.refusal import Refusal, unexpected
-
-            failure = e
-            if not isinstance(failure, Refusal):
-                logger.error("%s run %s failed", tool, run_id, exc_info=True)
-                failure = unexpected("wintools-mcp", tool, e)
-            # a started run's failure is its data, with the next step in it
-            reply = {"success": False, **failure.payload()}
-        job.reply, job.state = reply, outcome(reply)
-        job.finished = next(_finish_order)
-        job.done.set()
-        _evict()
-
-    job.task = asyncio.get_running_loop().create_task(run())
+    job.task = asyncio.get_running_loop().create_task(_settle(job, work(began)))
     return await wait(job, WAIT_SECONDS if seconds is None else seconds)
+
+
+async def _settle(job: Job, reply_of) -> None:
+    """The job's reply, once ``reply_of`` (awaited) gives it or fails."""
+    try:
+        reply = await reply_of
+    except Exception as e:  # noqa: BLE001 - the run failed: its reply says so
+        from wintools_mcp.refusal import Refusal, unexpected
+
+        failure = e
+        if not isinstance(failure, Refusal):
+            logger.error("%s run %s failed", job.tool, job.run_id, exc_info=True)
+            failure = unexpected("wintools-mcp", job.tool, e)
+        # a started run's failure is its data, with the next step in it
+        reply = {"success": False, **failure.payload()}
+    job.reply, job.state = reply, outcome(reply)
+    job.finished = next(_finish_order)
+    job.done.set()
+    _evict()
+
+
+def refused(tool: str, run_id: str, op_folder: str, recording) -> Job:
+    """A run its checks refused as the queue was full, their refusal (the
+    call's reply, naming the run id) still being written: kept as failed,
+    never queued, and get_windows_run(run_id) gives that refusal once
+    ``recording`` (the checks' task) ends."""
+    job = Job(run_id, tool, op_folder, state="failed")
+    _jobs[run_id] = job
+    job.task = asyncio.get_running_loop().create_task(_settle(job, recording))
+    return job
 
 
 async def wait(job: Job, seconds: float) -> dict:
