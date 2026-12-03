@@ -163,8 +163,15 @@ LISTS = {  # tool: (the discovery function it calls, its arguments)
 
 def _unexpected_reply(case, server, name, args, kind) -> dict:  # noqa: F811
     """The flagged reply to a call that failed unexpectedly: sift-common's
-    form, recorded under its audit id, naming the type only."""
-    result = anyio.run(server.call_tool, name, args)
+    form, recorded under its audit id, naming the type only. One that
+    escapes as an exception is that reply missing: an assert names it."""
+    try:
+        result = anyio.run(server.call_tool, name, args)
+    except Exception as e:  # noqa: BLE001 - unstructured: not the reply asked for
+        result = e
+    assert not isinstance(result, Exception), (
+        f"{name} raised {type(result).__name__}, not a flagged reply: {result}"
+    )
     assert result.isError is True, result
     sent = json.loads(result.content[0].text)
     assert sent["code"] == "internal_error" and sent["error_type"] == kind, sent

@@ -4,7 +4,8 @@ get_windows_run; its result is kept in wintools' memory.
 - A run longer than the wait answers {state: running, run_id, op_folder,
   message}; get_windows_run(run_id) gives its reply once done, under the
   run's own audit id. A run done within the wait answers as before. The
-  checks before a run count against the same wait.
+  checks before a run count against the same wait; one that never ends
+  fails the run at the run's own time limit.
 - A done run gives its reply whatever the wait, even one that ends just as
   the wait runs out.
 - A poll after a gateway reconnect still gets the reply. After a wintools
@@ -34,7 +35,7 @@ import anyio
 import pytest
 from test_batch_scan import _entries, case  # noqa: F401 - fixtures
 
-from wintools_mcp import jobs, operation
+from wintools_mcp import jobs, operation, security
 from wintools_mcp import server as srv
 from wintools_mcp.refusal import Refusal
 from wintools_mcp.tools import generic
@@ -153,6 +154,64 @@ def test_a_check_that_stalls_never_holds_the_reply(case, monkeypatch):  # noqa: 
         "next_step": "change command",
     }
     assert jobs._jobs[first["run_id"]].state == "failed"
+
+
+NEVER_ENDS = {  # tool: (its arguments, with a 1 s time limit; the check that hangs)
+    "run_windows_command": (
+        {"command": ["strings", "A"], "purpose": "run", "timeout": 1},
+        lambda mp, hang: mp.setattr(generic, "check_command", hang),
+    ),
+    "batch_scan": (
+        {"tool": "strings", "timeout": 1},
+        lambda mp, hang: mp.setattr(security, "validate_input_path", hang),
+    ),
+}
+
+
+@pytest.mark.parametrize("name", NEVER_ENDS)
+def test_a_check_that_never_ends_fails_the_run_at_its_time_limit(
+    case,  # noqa: F811
+    monkeypatch,
+    name,
+):
+    """A check before the run that never returns (a share that never
+    answers) holds the run no longer than the run's own time limit: a poll
+    then shows the run failed, with why and a next step, never queued."""
+    release = threading.Event()
+
+    def hang(*a, **k):
+        release.wait(30)
+        raise Refusal("released", "none")
+
+    args, stall = NEVER_ENDS[name]
+    if name == "batch_scan":
+        folder = case / "evidence"
+        folder.mkdir()
+        args = {**args, "directory": str(folder)}
+    monkeypatch.setattr(generic, "find_tool", lambda binary: f"C:/Tools/{binary}")
+    stall(monkeypatch, hang)
+    server = srv.create_server()
+    seen = {}
+
+    async def main():
+        began = time.monotonic()
+        try:
+            seen["first"] = _text(await server.call_tool(name, args))
+            seen["final"] = await _done(server, seen["first"]["run_id"])
+        finally:
+            seen["took"] = time.monotonic() - began
+            release.set()
+
+    anyio.run(main)
+    first, final = seen["first"], seen["final"]
+    assert first["state"] == "queued", first
+    assert seen["took"] < 5, seen  # the limit is 1 s; the check, 30 s
+    assert final["success"] is False, final
+    assert set(final) == {"success", "error", "next_step"}, final
+    assert "1-second time limit" in final["error"], final
+    assert final["next_step"].startswith("tell the examiner:"), final
+    assert jobs._jobs[first["run_id"]].state == "failed"
+    assert jobs.waiting() == 0  # it no longer counts toward the queue's limit
 
 
 def test_a_short_run_answers_as_before(case, runs):  # noqa: F811
