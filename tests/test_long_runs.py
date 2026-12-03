@@ -749,7 +749,8 @@ def test_checks_still_going_at_the_thread_limit_refuse_new_runs(
 LIMIT_PLUS = (
     "In a case, checks still going at this limit fail the run; while the case "
     "share does not answer, that failure can take up to the longer of this "
-    "limit and the call's 60-second wait, plus "
+    "limit and the call's wait (60 seconds unless WINTOOLS_WAIT_SECONDS sets "
+    "it), plus "
     f"{jobs.RECORD_SECONDS:g} seconds, to report."
 )
 

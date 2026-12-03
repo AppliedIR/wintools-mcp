@@ -767,8 +767,9 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
             timeout: Total timeout in seconds (default 3600). In a case,
                 checks still going at this limit fail the run; while the
                 case share does not answer, that failure can take up to
-                the longer of this limit and the call's 60-second wait,
-                plus 30 seconds, to report.
+                the longer of this limit and the call's wait (60 seconds
+                unless WINTOOLS_WAIT_SECONDS sets it), plus 30 seconds, to
+                report.
         """
         import fnmatch
         import os
@@ -1233,8 +1234,9 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
             timeout: Override timeout in seconds (0 = default). In a case,
                 checks still going at this limit fail the run; while the
                 case share does not answer, that failure can take up to
-                the longer of this limit and the call's 60-second wait,
-                plus 30 seconds, to report.
+                the longer of this limit and the call's wait (60 seconds
+                unless WINTOOLS_WAIT_SECONDS sets it), plus 30 seconds, to
+                report.
             save_output: Save stdout/stderr to files with SHA-256 hashes.
             input_files: Files this command reads. Server auto-detects
                 as backup for cataloged tools.
