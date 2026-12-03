@@ -288,9 +288,10 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
         what stalled, and gets a fixed bound for that small write
         (jobs.RECORD_SECONDS), whatever the run's limit, even 0: past it,
         the reply has no audit_id and says the entry was not written in
-        time but may still be, under the run id. So the failure can take
-        up to the limit plus that bound to report, as each tool's
-        description says. A call refused as the queue is full names no
+        time but may still be, under the run id. The limit is checked only
+        once the call's wait ends, so the failure can take up to the longer
+        of the limit and that wait, plus that bound, to report, as each
+        tool's description says. A call refused as the queue is full names no
         run: its check is cancelled, and nothing is recorded under the run
         id it was given; a check already recording its refusal (the reply,
         naming the run id) gets the same bound, so such a call answers
@@ -766,7 +767,8 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
             timeout: Total timeout in seconds (default 3600). In a case,
                 checks still going at this limit fail the run; while the
                 case share does not answer, that failure can take up to
-                this limit plus 30 seconds to report.
+                the longer of this limit and the call's 60-second wait,
+                plus 30 seconds, to report.
         """
         import fnmatch
         import os
@@ -1231,7 +1233,8 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
             timeout: Override timeout in seconds (0 = default). In a case,
                 checks still going at this limit fail the run; while the
                 case share does not answer, that failure can take up to
-                this limit plus 30 seconds to report.
+                the longer of this limit and the call's 60-second wait,
+                plus 30 seconds, to report.
             save_output: Save stdout/stderr to files with SHA-256 hashes.
             input_files: Files this command reads. Server auto-detects
                 as backup for cataloged tools.
