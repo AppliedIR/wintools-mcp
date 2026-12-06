@@ -381,4 +381,6 @@ def test_the_whole_installer_parses():
 
 def test_the_help_no_longer_offers_an_air_gapped_install():
     assert "Air-gapped lab" not in TEXT and "pre-staged directory" not in TEXT
-    assert "needs\n    # internet access to both" in TEXT
+    # the sentence, whatever its wrap: each line's leading "#" dropped
+    lines = (line.strip().lstrip("#") for line in TEXT.splitlines())
+    assert "needs internet access to both" in " ".join(" ".join(lines).split())
