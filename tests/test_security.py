@@ -114,7 +114,7 @@ class TestValidateInputPath:
         vhir_dir = Path.home() / ".vhir"
         fake_resolved = vhir_dir / "config.yaml"
         with patch("wintools_mcp.security.Path.resolve", return_value=fake_resolved):
-            with pytest.raises(ValueError, match="blocked"):
+            with pytest.raises(ValueError, match="Valhuntir config directory"):
                 validate_input_path(str(fake_resolved))
 
     def test_blocked_vhir_subdir(self, tmp_path):
@@ -125,7 +125,7 @@ class TestValidateInputPath:
         vhir_dir = Path.home() / ".vhir"
         fake_resolved = vhir_dir / "tls" / "wintools-key.pem"
         with patch("wintools_mcp.security.Path.resolve", return_value=fake_resolved):
-            with pytest.raises(ValueError, match="blocked"):
+            with pytest.raises(ValueError, match="Valhuntir config directory"):
                 validate_input_path(str(fake_resolved))
 
     def test_allowed_path(self, tmp_path):

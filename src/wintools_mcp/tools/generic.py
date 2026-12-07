@@ -381,7 +381,7 @@ def check_command(
     # Sanitize extra args
     sanitize_extra_args(command[1:], tool_name=binary_name)
 
-    # Validate file path arguments against blocked system directories
+    # Refuse file path arguments that resolve inside ~/.vhir
     for arg in command[1:]:
         if arg.startswith("-"):
             continue  # Skip flags (e.g. -o, --format=csv)

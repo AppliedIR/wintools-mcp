@@ -79,8 +79,8 @@ def validate_input_path(path: str) -> str:
         blocked_lower = blocked.replace("/", "\\").lower()
         if norm == blocked_lower or norm.startswith(blocked_lower + "\\"):
             raise ValueError(
-                f"Access denied: path '{path}' resolves to '{resolved}' "
-                f"which is inside blocked system directory '{blocked}'"
+                f"Access denied: path '{path}' resolves to '{resolved}', "
+                f"which is inside the Valhuntir config directory '{blocked}'"
             )
     return resolved
 
