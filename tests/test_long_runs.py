@@ -109,11 +109,16 @@ async def _poll(server, run_id, wait=5):
     )
 
 
+# A poll's state while the run's reply is not in yet ("failing": failed, its
+# audit entry still being written)
+PENDING = ("queued", "running", "failing")
+
+
 async def _done(server, run_id):
     """Poll (each waits at most jobs.WAIT_SECONDS) until the reply is in."""
     for _ in range(40):
         got = await _poll(server, run_id)
-        if got.get("state") not in ("queued", "running"):
+        if got.get("state") not in PENDING:
             return got
     raise AssertionError(f"{run_id} never finished")
 
@@ -260,6 +265,64 @@ def test_a_check_that_never_ends_fails_the_run_at_its_time_limit(
     assert recorded == [
         (name, run_id, {"error": final["error"], "next_step": final["next_step"]})
     ]
+
+
+@pytest.mark.parametrize("name", NEVER_ENDS)
+def test_a_time_limit_failure_reports_failing_until_its_entry_is_written(
+    case,  # noqa: F811
+    monkeypatch,
+    name,
+):
+    """At the run's time limit the run is failed and out of the queue, and
+    its audit entry is still being written (held here): a poll then says
+    "failing", with no success and a message to poll again, never "failed",
+    a word for a run that is done. Once the entry is written, a poll gives
+    the run's reply: why it failed, under its audit id."""
+    args, release, ended = _never_ends(case, monkeypatch, name, raises=RuntimeError)
+    held, real = threading.Event(), AuditWriter.log
+
+    def log(self, *a, **entry):
+        held.wait(30)
+        return real(self, *a, **entry)
+
+    monkeypatch.setattr(AuditWriter, "log", log)
+    server = srv.create_server()
+    seen = {}
+
+    async def main():
+        try:
+            seen["first"] = _text(await server.call_tool(name, args))
+            job = jobs._jobs[seen["first"]["run_id"]]
+            for _ in range(100):  # the run's 1 s time limit comes
+                if job.state == "failed":
+                    break
+                await asyncio.sleep(0.05)
+            seen["mid"] = await _poll(server, job.run_id, wait=0)
+            held.set()
+            seen["final"] = await _done(server, job.run_id)
+        finally:
+            held.set()
+            release.set()
+
+    anyio.run(main)
+    assert ended.wait(5), "the check's thread never ended"
+    run_id, mid, final = seen["first"]["run_id"], seen["mid"], seen["final"]
+    assert mid["state"] == "failing" and "success" not in mid, mid
+    assert mid["run_id"] == run_id, mid
+    assert "get_windows_run(run_id) again" in mid["message"], mid
+    assert final["success"] is False and final["audit_id"] == run_id, final
+    assert "1-second time limit" in final["error"], final
+
+
+def test_the_running_message_and_get_windows_runs_description_name_failing():
+    """A client following a run reads its state: "failing" is named as not
+    done yet, beside queued and running, wherever the states are listed."""
+    server = srv.create_server()
+    tools = {t.name: t for t in anyio.run(server.list_tools)}
+    said = " ".join(tools["get_windows_run"].description.split())
+    assert "failing" in said, said
+    running = jobs.Job("r1", "strings", "op", state="running")
+    assert "failing" in jobs.running_reply(running)["message"]
 
 
 class _RecordedFutures:
