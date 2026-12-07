@@ -65,12 +65,12 @@ def sanitize_extra_args(extra_args: list[str], tool_name: str = "") -> list[str]
 
 
 def validate_input_path(path: str) -> str:
-    """Validate that an input file path is not in a blocked Windows system directory.
+    """Refuse an input path that resolves inside ~/.vhir.
 
-    Resolves the path, normalizes separators and case, then checks against a
-    blocklist of sensitive Windows system directories. Raises ValueError if the
-    resolved path falls within a blocked directory. Returns the resolved path
-    string if valid.
+    Resolves the path, normalizes separators and case, then compares it with
+    ~/.vhir, the Valhuntir config directory. Raises ValueError when the
+    resolved path is ~/.vhir or inside it. Returns the resolved path string
+    otherwise.
     """
     resolved = str(Path(path).resolve())
     # Normalize: lowercase + canonical backslash separator (Windows convention)
