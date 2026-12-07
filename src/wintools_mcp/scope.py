@@ -4,8 +4,10 @@ that puts a tool in its own live mode on the Windows host.
 wintools runs Windows forensic tools on data already in the case. These
 checks read the command's arguments only, so they touch no file and no
 network before refusing. Each tool's switches are as its own help names
-them (tests/fixtures/tool_help). A file the tool reads (a KAPE module that
-collects, a rules file) is not checked.
+them (tests/fixtures/tool_help). Live mode is checked for sigcheck,
+autorunsc, hayabusa, EvtxECmd, SQLECmd, RECmd, SBECmd, AppCompatCacheParser,
+yara and kape. For kape, target mode (tsource, target, tdest), sync, rlc and
+the upload switches (those starting sc, s3, as or sftp) are refused.
 """
 
 from __future__ import annotations
