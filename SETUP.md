@@ -29,6 +29,8 @@ git clone https://github.com/AppliedIR/wintools-mcp.git; cd wintools-mcp
 Set-ExecutionPolicy -Scope Process Bypass -Force; .\scripts\setup-windows.ps1
 ```
 
+Run these in `C:\Tools\vhir` (create it first), the installer's install folder by default (`-InstallDir`): the installer sets up the clone at `C:\Tools\vhir\wintools-mcp`.
+
 The installer runs 7 phases: prerequisites, install, examiner identity, tool scan, case directory setup, MCP server start, and auto-start configuration.
 
 ### Installer Modes
