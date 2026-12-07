@@ -73,3 +73,39 @@ class TestRunCommand:
         ):
             with pytest.raises(ValueError, match="Blocked"):
                 run_command(["testtool.exe", "--exec", "malicious"])
+
+
+class TestAFileTheCheckFound:
+    """A run given the file its check found (tool_path) doesn't look the tool
+    up again, and still gets every other check."""
+
+    def test_it_runs_that_file_and_never_looks_again(self, test_catalog):
+        proc = MagicMock()
+        proc.stdout = io.BytesIO(b"output")
+        proc.stderr = io.BytesIO(b"")
+        proc.returncode = 0
+        proc.wait.return_value = 0
+        with (
+            patch("wintools_mcp.tools.generic.find_tool") as find,
+            patch("wintools_mcp.executor.subprocess.Popen", return_value=proc) as popen,
+        ):
+            run_command(
+                ["testtool.exe", "-f", "input.hve"], tool_path="/checked/testtool.exe"
+            )
+        assert find.call_count == 0
+        assert popen.call_args[0][0][0] == "/checked/testtool.exe"
+
+    @pytest.mark.parametrize(
+        "command, error",
+        [
+            (["cmd.exe", "/c", "dir"], DenylistError),
+            (["unknown_tool.exe", "--help"], ToolNotInCatalogError),
+            (["testtool.exe", "--exec", "malicious"], ValueError),
+        ],
+        ids=["denylisted", "not-in-catalog", "blocked-argument"],
+    )
+    def test_the_other_checks_still_refuse(self, test_catalog, command, error):
+        with patch("wintools_mcp.executor.subprocess.Popen") as popen:
+            with pytest.raises(error):
+                run_command(command, tool_path="/checked/tool.exe")
+        assert popen.call_count == 0

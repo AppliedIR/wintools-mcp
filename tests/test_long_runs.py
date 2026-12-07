@@ -325,6 +325,85 @@ def test_the_running_message_and_get_windows_runs_description_name_failing():
     assert "failing" in jobs.running_reply(running)["message"]
 
 
+def test_a_run_runs_the_file_its_check_found(case, runs, monkeypatch):  # noqa: F811
+    """A case run looks its tool up when it is asked for and again when it
+    starts, never a third time: the file that runs is the one the start's
+    check found, whatever a later lookup would answer."""
+    asked = []
+
+    def find_tool(name):
+        asked.append(name)
+        return f"C:/Tools{len(asked)}/{name}"
+
+    monkeypatch.setattr(generic, "find_tool", find_tool)
+    ran = []
+    execute = generic.execute
+    monkeypatch.setattr(
+        generic,
+        "execute",
+        lambda command, **k: ran.append(command[0]) or execute(command, **k),
+    )
+    runs["seconds"]["one"] = 0.1
+    seen = {}
+
+    async def main():
+        server = srv.create_server()
+        first = await _run(server, "one")
+        seen["final"] = (
+            await _done(server, first["run_id"]) if "run_id" in first else first
+        )
+
+    anyio.run(main)
+    assert seen["final"]["success"] is True, seen["final"]
+    assert asked == ["strings64.exe", "strings64.exe"], asked
+    assert ran == ["C:/Tools2/strings64.exe"], ran
+
+
+def test_a_batch_runs_one_tool_file_for_every_file_and_records_it(
+    case,  # noqa: F811
+    runs,
+    monkeypatch,
+):
+    """A case batch looks its tool up when it is asked for and again when it
+    starts, never per file: every file runs the file the start's check
+    found, and the reply records that file."""
+    asked = []
+
+    def find_tool(name):
+        asked.append(name)
+        return f"C:/Tools{len(asked)}/{name}"
+
+    monkeypatch.setattr(generic, "find_tool", find_tool)
+    ran = []
+    execute = generic.execute
+    monkeypatch.setattr(
+        generic,
+        "execute",
+        lambda command, **k: ran.append(command[0]) or execute(command, **k),
+    )
+    folder = case / "evidence" / "dlls"
+    folder.mkdir(parents=True)
+    for name in ("a.dll", "b.dll", "c.dll"):
+        (folder / name).write_bytes(b"MZ" + name.encode())
+        runs["seconds"][str(folder / name)] = 0.05
+    seen = {}
+
+    async def main():
+        server = srv.create_server()
+        first = _text(await server.call_tool(
+            "batch_scan", {"tool": "sigcheck", "directory": str(folder)}))  # fmt: skip
+        seen["final"] = (
+            await _done(server, first["run_id"]) if "run_id" in first else first
+        )
+
+    anyio.run(main)
+    final = seen["final"]
+    assert len(final["results"]) == 3 and not final.get("errors"), final
+    assert asked == ["sigcheck.exe", "sigcheck.exe"], asked
+    assert ran == ["C:/Tools2/sigcheck.exe"] * 3, ran
+    assert final["resolved_path"] == "C:/Tools2/sigcheck.exe", final
+
+
 class _RecordedFutures:
     """server's asyncio, recording each future ensure_future makes."""
 

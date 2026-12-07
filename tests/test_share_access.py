@@ -83,6 +83,10 @@ def test_a_share_that_comes_back_clears_the_error(denied, monkeypatch):
 def test_a_run_says_why_it_wasnt_audited(denied, tmp_path, monkeypatch):
     from wintools_mcp import server as srv
 
+    # the tool is checked before the run, on any host: installed or not here
+    monkeypatch.setattr(
+        "wintools_mcp.tools.generic.find_tool", lambda name: f"C:/Tools/{name}"
+    )
     monkeypatch.setattr(
         "wintools_mcp.tools.generic.run_command",
         lambda command, **k: {"exit_code": 0, "stdout": "ok", "stderr": ""},
