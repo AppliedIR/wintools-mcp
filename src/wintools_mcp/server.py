@@ -473,10 +473,11 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
     async def get_windows_run(run_id: str, wait: int = 30) -> dict:
         """The result of a long run_windows_command or batch_scan (the run_id
         its reply named): waits up to ``wait`` seconds (at most about 60), then
-        gives the reply, or whether it is queued, running, stopped or failed,
-        or that wintools has no record of it (it may have restarted, or let
-        the reply go after newer runs finished). Poll it
-        every 30 seconds until the run is done."""
+        gives the reply, or whether it is queued, running or failing (failed,
+        its reply with why still coming once its audit entry is written), or
+        that wintools has no record of it (it may have restarted, or let the
+        reply go after newer runs finished). Poll it every 30 seconds until the
+        run is done: until it gives the reply."""
         return await jobs.poll(run_id, float(wait))
 
     # --- Discovery ---

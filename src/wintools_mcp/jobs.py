@@ -240,21 +240,26 @@ def deliver(job_reply: dict, first: bool) -> dict:
 
 
 def running_reply(job: Job) -> dict:
-    if job.state == "failed":  # its reply is not ready yet
+    """A poll's answer while the job's reply is not in: queued, running, or
+    failing (failed, out of the queue, its audit entry still being written).
+    "failed" is never said here: the job is not done until its reply is in."""
+    state = "failing" if job.state == "failed" else job.state
+    if state == "failing":
         message = (
-            f"The {job.tool} run failed; its reply, with why, comes once its "
+            f"The {job.tool} run is failing; its reply, with why, comes once its "
             "audit entry is written or can't be. Call get_windows_run(run_id) "
             f"again in {POLL_EVERY} for it."
         )
     else:
         message = (
-            f"The {job.tool} run is {job.state}. Call get_windows_run(run_id) every "
+            f"The {job.tool} run is {state}. Call get_windows_run(run_id) every "
             f"{POLL_EVERY} to follow it, and report its progress to the examiner, "
-            "until it is finished, stopped or failed. Its result survives a gateway "
+            "until it is finished, stopped or failed (failing: its reply, with "
+            "why, is still coming; keep polling). Its result survives a gateway "
             "restart, but not a wintools restart."
         )
     return {
-        "state": job.state,
+        "state": state,
         "run_id": job.run_id,
         "op_folder": job.op_folder,
         "message": message,
