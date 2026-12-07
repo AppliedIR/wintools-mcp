@@ -1,8 +1,8 @@
 """A folder a run reads is recorded the way sift's tracer reads it: `folder:
 {files, bytes, sha256}`, the digest by the same formula as sift-common's
-file_identity.folder_digest; over a limit, as before (`folder: true`). And a
-folder the command names after a flag that isn't the catalog's file flag is
-the command's input, not one the AI declared (0.6.6.3, item 2).
+file_identity.folder_digest; over a limit, `folder: true`. And a folder the
+command names after a flag that isn't the catalog's file flag is the command's
+input, not one the AI declared.
 
 The share is a local folder that is the active case; tools are stand-ins and
 no process starts (test_run_records' fixtures). Values are synthetic."""
@@ -20,12 +20,12 @@ from test_run_records import _entries, _run, case, sha, tools  # noqa: F401 - fi
 from wintools_mcp import operation
 from wintools_mcp.config import get_config
 
-# R5: the shared vector, asserted in sift-common's tests too
+# the shared vector, asserted in sift-common's tests too
 VECTOR = [("a.pf", "aa" * 32), ("b.pf", "bb" * 32), ("sub/c.pf", "cc" * 32)]
 VECTOR_HEX = "a66c8a027f0d0b941b3b182e5226a918c4aba831115bc22f47086b47be3179eb"
 
 
-def test_r5_the_shared_folder_digest_vector():
+def test_the_folder_digest_matches_sift_common_s_vector():
     assert operation.folder_digest(VECTOR) == VECTOR_HEX
     assert operation.folder_digest(list(reversed(VECTOR))) == VECTOR_HEX
 
@@ -59,8 +59,8 @@ def _hayabusa(case, tools, folder: Path) -> dict:  # noqa: F811
     return {Path(i["path"]).name: i for i in entry["inputs"]}[folder.name]
 
 
-# R3: the folder's record carries the digest and counts
-def test_r3_a_folder_input_carries_its_digest_and_counts(case, tools):  # noqa: F811
+# the folder's record carries the digest and counts
+def test_a_folder_input_carries_its_digest_and_counts(case, tools):  # noqa: F811
     folder, pairs = _prefetch(case)
     rec = _hayabusa(case, tools, folder)
     size = sum((folder / rel).stat().st_size for rel, _ in pairs)
@@ -73,20 +73,22 @@ def test_r3_a_folder_input_carries_its_digest_and_counts(case, tools):  # noqa: 
     ("FOLDER_BYTES", 10),  # more bytes than the limit
     ("HASH_LIMIT", 5),  # a member over the per-file hash limit
 ], ids=["files", "bytes", "member"])  # fmt: skip
-def test_r3_over_a_limit_it_is_recorded_as_before(case, tools, monkeypatch, limit):  # noqa: F811
+def test_a_folder_over_a_limit_gets_no_digest(case, tools, monkeypatch, limit):  # noqa: F811
     monkeypatch.setattr(operation, *limit)
     folder, _pairs = _prefetch(case)
     rec = _hayabusa(case, tools, folder)
     assert rec["folder"] is True and "sha256" not in rec
 
 
-# R3 RED: over a limit, the walk stops at the entry that passes it (limit + 1
-# files, or the file that takes the bytes over); not the whole tree first
+# over a limit, the walk stops at the entry that passes it (limit + 1 files, or
+# the file that takes the bytes over), without walking the whole tree first
 @pytest.mark.parametrize("limit, seen", [
     (("FOLDER_FILES", 3), 4),  # the 4th file passes 3 files
     (("FOLDER_BYTES", 25), 3),  # 10-byte files: the 3rd passes 25 bytes
 ], ids=["files", "bytes"])  # fmt: skip
-def test_r3_over_a_limit_the_walk_stops(tmp_path, monkeypatch, limit, seen):
+def test_over_a_limit_the_walk_stops_at_the_entry_that_passes_it(
+    tmp_path, monkeypatch, limit, seen
+):
     folder = tmp_path / "big"
     folder.mkdir()
     for i in range(10):
@@ -121,11 +123,11 @@ def _odd(folder: Path, kind: str) -> None:
         (folder / "sub").chmod(0)
 
 
-# R3 CONTROL: no digest unless every member is a regular file the walk saw
+# no digest unless every member is a regular file the walk saw
 @pytest.mark.parametrize(
     "kind", ["empty", "file-link", "dir-link", "special", "unreadable"]
 )
-def test_r3_what_a_digest_cannot_pin_keeps_the_old_record(case, tools, kind):  # noqa: F811
+def test_a_folder_a_digest_cannot_pin_is_recorded_without_one(case, tools, kind):  # noqa: F811
     folder, _pairs = _prefetch(case)
     _odd(folder, kind)
     try:
@@ -136,9 +138,9 @@ def test_r3_what_a_digest_cannot_pin_keeps_the_old_record(case, tools, kind):  #
     assert rec["folder"] is True and "sha256" not in rec
 
 
-# R3 CONTROL: a member the walk saw but can't then be read (removed or locked
-# in between) gives no digest: the old record
-def test_r3_a_member_that_fails_to_hash_keeps_the_old_record(tmp_path, monkeypatch):
+# a member the walk saw but can't then be read (removed or locked in between)
+# gives no digest: `folder: true`
+def test_a_member_that_fails_to_hash_leaves_no_digest(tmp_path, monkeypatch):
     folder, _pairs = _prefetch(tmp_path)
     assert isinstance(operation.folder_record(folder), dict)  # readable: a digest
 
@@ -162,17 +164,17 @@ def _lstat_fails_for(monkeypatch, member: Path) -> None:
     monkeypatch.setattr(operation.os, "lstat", failing)
 
 
-# R3 RED (after CR): a member the walk listed but can't then lstat gives the
-# old record, `folder: true`, as on the base; not an exception
-def test_r3_a_member_that_fails_to_lstat_keeps_the_old_record(tmp_path, monkeypatch):
+# a member the walk listed but can't then lstat gives `folder: true`, not an
+# exception
+def test_a_member_that_fails_to_lstat_leaves_no_digest(tmp_path, monkeypatch):
     folder, _pairs = _prefetch(tmp_path)
     _lstat_fails_for(monkeypatch, folder / "B.pf")
     assert operation.folder_record(folder) is True
 
 
-# R3 RED (after CR): through the server, the folder's record keeps its share
-# and SIFT paths with `folder: true`, not {path, error}
-def test_r3_a_member_that_fails_to_lstat_keeps_its_paths(case, tools, monkeypatch):  # noqa: F811
+# through the server, that folder's record keeps its share and SIFT paths with
+# `folder: true`, not {path, error}
+def test_an_lstat_failure_keeps_the_folder_s_paths(case, tools, monkeypatch):  # noqa: F811
     folder, _pairs = _prefetch(case)
     _lstat_fails_for(monkeypatch, folder / "B.pf")
     rec = _hayabusa(case, tools, folder)
@@ -198,9 +200,9 @@ def _pecmd(tools, case, *args) -> dict:  # noqa: F811
     return entry
 
 
-# R4 RED: a folder named after a flag that isn't the catalog's, with the caller
-# listing it too (as the ingest does): parsed, not declared; the output not an input
-def test_r4_a_folder_the_command_names_is_parsed_not_declared(case, tools):  # noqa: F811
+# a folder named after a flag that isn't the catalog's, with the caller listing
+# it too (as the ingest does): parsed, not declared; the output not an input
+def test_a_folder_the_command_names_is_parsed_not_declared(case, tools):  # noqa: F811
     folder, pairs = _prefetch(case)
     out = case / "work" / "pecmd"
     out.mkdir(parents=True)
@@ -211,7 +213,7 @@ def test_r4_a_folder_the_command_names_is_parsed_not_declared(case, tools):  # n
     assert by_name["stage1"]["folder"]["sha256"] == _formula(pairs)
 
 
-def test_r4_the_callers_listing_of_it_does_not_make_it_declared(case, tools):  # noqa: F811
+def test_the_caller_listing_a_parsed_folder_does_not_make_it_declared(case, tools):  # noqa: F811
     folder, _pairs = _prefetch(case)
     out = case / "work" / "pecmd"
     out.mkdir(parents=True)
@@ -230,7 +232,7 @@ def test_r4_the_callers_listing_of_it_does_not_make_it_declared(case, tools):  #
     ]
 
 
-def test_r4_one_folder_named_twice_is_one_input(case, tools):  # noqa: F811
+def test_one_folder_named_twice_is_one_input(case, tools):  # noqa: F811
     folder, _pairs = _prefetch(case)
     out = case / "work" / "pecmd"
     out.mkdir(parents=True)
@@ -240,10 +242,10 @@ def test_r4_one_folder_named_twice_is_one_input(case, tools):  # noqa: F811
     assert [Path(i["path"]).name for i in entry["inputs"]] == ["stage1"]
 
 
-# R4b CONTROL: the catalog flag finds the input: the list is as today, and a
-# folder after a non-output flag is not added (test_local_work_folder's exact
-# lists are the other half of this row, unchanged)
-def test_r4b_a_catalog_call_keeps_its_input_list(case, tools):  # noqa: F811
+# when the catalog flag finds the input, it is the only input: a folder after a
+# flag that isn't an output flag is not added (test_local_work_folder checks
+# the exact lists)
+def test_a_catalog_flag_s_input_is_the_only_input(case, tools):  # noqa: F811
     folder, _pairs = _prefetch(case)
     out = case / "work" / "pecmd"
     out.mkdir(parents=True)
@@ -255,10 +257,10 @@ def test_r4b_a_catalog_call_keeps_its_input_list(case, tools):  # noqa: F811
     assert entry["inputs"][0]["sha256"] == sha(pf)
 
 
-# Amendment 1 (:43, option (a)): the fallback's file rule is base's, relative
-# or absolute; a folder only from an absolute token; an output flag's value
-# never. A relative token is read from where the tool runs: with no case, the
-# working folder (in a case, the run's own new folder, which holds nothing yet)
+# Without a catalog flag, a file is taken from a relative or an absolute token,
+# a folder only from an absolute one, and an output flag's value never. A
+# relative token is read from where the tool runs: with no case, the working
+# folder (in a case, the run's own new folder, which holds nothing yet)
 def _no_case(case, monkeypatch, cwd: Path) -> None:  # noqa: F811
     """No case dir, as test_relative_case_path's no-case row; the share keeps
     its marker and the audit its folder, so the run is recorded."""
@@ -268,8 +270,8 @@ def _no_case(case, monkeypatch, cwd: Path) -> None:  # noqa: F811
     monkeypatch.chdir(cwd)
 
 
-# CONTROL (green on base): a relative token naming a file is recorded
-def test_amend_a_relative_file_is_recorded(case, tools, monkeypatch):  # noqa: F811
+# a relative token naming a file is recorded
+def test_a_relative_file_token_is_recorded(case, tools, monkeypatch):  # noqa: F811
     folder, _pairs = _prefetch(case)
     _no_case(case, monkeypatch, folder)
     out = case / "work" / "pecmd"
@@ -281,8 +283,8 @@ def test_amend_a_relative_file_is_recorded(case, tools, monkeypatch):  # noqa: F
     assert entry["inputs"][0]["sha256"] == sha(folder / "A.pf")
 
 
-# CONTROL: a relative token naming a folder is not taken
-def test_amend_a_relative_folder_is_not_recorded(case, tools, monkeypatch):  # noqa: F811
+# a relative token naming a folder is not taken
+def test_a_relative_folder_token_is_not_recorded(case, tools, monkeypatch):  # noqa: F811
     folder, _pairs = _prefetch(case)
     _no_case(case, monkeypatch, folder.parent)
     out = case / "work" / "pecmd"
@@ -291,10 +293,10 @@ def test_amend_a_relative_folder_is_not_recorded(case, tools, monkeypatch):  # n
     assert entry["inputs"] == []
 
 
-# CONTROL: an output flag's value that is an existing folder is not an input,
-# named before the input or after it
+# an output flag's value that is an existing folder is not an input, named
+# before the input or after it
 @pytest.mark.parametrize("first", ["output", "input"])
-def test_amend_an_output_flag_folder_is_not_recorded(case, tools, first):  # noqa: F811
+def test_an_output_flag_s_folder_is_not_an_input(case, tools, first):  # noqa: F811
     folder, _pairs = _prefetch(case)
     out = case / "work" / "pecmd"
     out.mkdir(parents=True)
@@ -306,9 +308,9 @@ def test_amend_an_output_flag_folder_is_not_recorded(case, tools, first):  # noq
     assert all(Path(i["path"]).name != "pecmd" for i in entry["inputs"])
 
 
-# RED: an existing file an output flag names is what the run writes over, not
-# an input (base records it as a parsed input, with its old bytes' hash)
-def test_amend_an_existing_file_an_output_flag_names_is_not_an_input(case, tools):  # noqa: F811
+# an existing file an output flag names is what the run writes over, not an
+# input: it isn't recorded with its old bytes' hash
+def test_an_existing_file_an_output_flag_names_is_not_an_input(case, tools):  # noqa: F811
     folder, _pairs = _prefetch(case)
     out = case / "work" / "pecmd"
     out.mkdir(parents=True)

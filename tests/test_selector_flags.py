@@ -49,7 +49,7 @@ def test_a_selector_flags_value_is_not_an_input(
     assert argv[1:] == args  # exactly as given, -a's "*" included
     (entry,) = _entries(case)
     # -z's two folders are what autorunsc reads (Sysinternals' Autoruns page):
-    # parsed inputs (0.6.6.3, item 2); -a's "*" is a selector, not a path
+    # parsed inputs; -a's "*" is a selector, not a path
     assert [(i["sift_path"], i["found"]) for i in entry["inputs"]] == [
         ("evidence/Windows", "parsed"),
         ("evidence/Users/u", "parsed"),
