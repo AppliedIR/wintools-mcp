@@ -343,10 +343,14 @@ def _accept_eula(command: list[str], td) -> str:
     )
 
 
-def check_command(command: list[str], op_dir: str | None = None) -> str:
+def check_command(
+    command: list[str], op_dir: str | None = None, tool_path: str | None = None
+) -> str:
     """What run_command checks before anything is made or run, so a caller
     can refuse before it starts: the tool's file, or DenylistError,
-    ToolNotInCatalogError, OutOfScopeError or ValueError."""
+    ToolNotInCatalogError, OutOfScopeError or ValueError. With ``tool_path``
+    (the file an earlier check of this command found) the tool isn't looked
+    up again, so the file checked is the file run; every other check runs."""
     if not command:
         raise ValueError("Empty command")
 
@@ -367,7 +371,7 @@ def check_command(command: list[str], op_dir: str | None = None) -> str:
 
     # Resolve binary path -- refuse to proceed if binary is not found
     binary_name = Path(command[0]).name
-    resolved = find_tool(binary_name)
+    resolved = tool_path or find_tool(binary_name)
     if not resolved:
         raise ToolNotInCatalogError(
             f"Tool '{binary_name}' is in the catalog but not installed on this system. "
@@ -424,14 +428,17 @@ def run_command(
     input_files: list[str] | None = None,
     op_dir: str | None = None,
     companions: list[str] | None = None,
+    tool_path: str | None = None,
 ) -> dict:
     """Execute a catalog-approved command with denylist enforcement.
 
     With ``op_dir`` (a run in a case) the tool runs in that folder, made
     empty first, its injected output goes there, and so does its stdout as
     the bytes it wrote. The result names the tool's file (``tool_path``).
+    Given ``tool_path``, the file the caller's own check found, that file
+    runs: the tool isn't looked up again (check_command).
     """
-    resolved = check_command(command, op_dir)
+    resolved = check_command(command, op_dir, tool_path)
     binary_name = Path(command[0]).name
     command = [resolved] + command[1:]
     tool_path = resolved

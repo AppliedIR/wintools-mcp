@@ -686,9 +686,10 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
         filter_pattern: str = "",
         max_files: int = 500,
         timeout: int = 3600,
-    ) -> None:
+    ) -> str:
         """batch_scan's checks, before anything runs: a Refusal when the
-        call can't go ahead."""
+        call can't go ahead; else the tool's file, the one every file's
+        run runs."""
         import os
 
         from wintools_mcp.scope import refusal
@@ -715,7 +716,9 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
         # refused before any file is read, the folder empty or full
         td = get_tool_def(tool)
         try:
-            check_command([td.binary if td and td.exec_type != "script" else tool])
+            found = check_command(
+                [td.binary if td and td.exec_type != "script" else tool]
+            )
         except (DenylistError, ToolNotInCatalogError) as e:
             raise Refusal(
                 str(e),
@@ -728,6 +731,7 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
             os.scandir(directory).close()
         except OSError as e:
             raise scan_refusal(e) from None
+        return found
 
     def scan_refusal(e: OSError) -> Refusal:
         return Refusal(
@@ -784,7 +788,9 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
         from wintools_mcp.tools.generic import _make_dir, _new_folder
         from wintools_mcp.tools.generic import run_command as _run
 
-        scan_checks(tool, directory, filter_pattern, max_files, timeout)
+        # the tool's file, as the check found it: every file runs that one,
+        # never a file a later lookup finds
+        tool_path = scan_checks(tool, directory, filter_pattern, max_files, timeout)
         cfg = get_config()
 
         # Safety caps
@@ -868,7 +874,9 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
                 except OSError as e:  # unread, but the tool may still read it
                     record = {"path": filepath, "error": e.strerror or str(e)}
                 r = _run(
-                    [binary, filepath], purpose=f"batch scan {i + 1}/{len(all_files)}"
+                    [binary, filepath],
+                    purpose=f"batch scan {i + 1}/{len(all_files)}",
+                    tool_path=tool_path,
                 )
                 row["exit_code"] = r.get("exit_code")
                 version = version or versions.tool_version(r.get("tool_path"), td)
@@ -1173,9 +1181,10 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
                     "the case's extractions folder first)",
                 )
 
-        # The command itself, as the run will check it
+        # The command itself, as the run will check it: the tool's file it
+        # finds is the one the run runs (tool_path), never looked up again
         try:
-            check_command(command, op_dir)
+            tool_path = check_command(command, op_dir)
         except (DenylistError, ToolNotInCatalogError) as e:
             raise refused(
                 str(e),
@@ -1199,6 +1208,7 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
             "parsed": parsed,
             "declared": declared,
             "detection_method": detection_method,
+            "tool_path": tool_path,
         }
 
     def run_deadline(
@@ -1330,6 +1340,7 @@ def create_server(config: WintoolsConfig | None = None) -> RefusingFastMCP:
                 save_output=save_output,
                 op_dir=op_dir,
                 companions=[c["path"] for c in companions],
+                tool_path=checks["tool_path"],
             )
             elapsed = time.monotonic() - start
 
