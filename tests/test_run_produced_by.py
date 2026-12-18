@@ -142,7 +142,7 @@ def test_a_wrong_type_is_refused_by_the_mcp_layer_and_nothing_runs(case, tools, 
 
 
 def test_a_json_list_string_through_the_mcp_layer_is_taken_as_the_list(case, tools):  # noqa: F811
-    """The MCP layer parses a string that is a JSON list (spec Rev 3.1)."""
+    """The MCP layer parses a string that is a JSON list."""
     ev = _evtx(case)
     calls: list = []
     args = {
