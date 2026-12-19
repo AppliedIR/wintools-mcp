@@ -1,4 +1,4 @@
-# argv: hayabusa csv-timeline --help (SIFT, Hayabusa v3.9.0, captured 2026-10-13 by arch-worker; rc 0; stdout)
+# argv: hayabusa csv-timeline --help (SIFT, Hayabusa v3.9.0, captured 2026-10-13; rc 0; stdout)
 Hayabusa v3.9.0 - Showa Day Release
 Yamato Security (https://github.com/Yamato-Security/hayabusa - @SecurityYamato)
 
