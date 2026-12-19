@@ -166,12 +166,18 @@ class AuditWriter:
         if env_audit:
             return Path(env_audit)
         from wintools_mcp import share_guard
+        from wintools_mcp.config import get_config, pinned
 
+        config = get_config()  # inside a run: the case it started in
         try:  # the case's own log, whichever way it's found
-            share_guard.before_write()
+            share_guard.before_write(config)
         except share_guard.ShareRefused:
             return None  # noted for /health
-        from wintools_mcp.config import pinned
+        if config.share_root and config.active_case:
+            # joined: the marker just proved the share is the active case, so
+            # its audit folder needs no look at CASE.yaml (some boxes refuse
+            # reads of it)
+            return Path(config.share_root) / "audit"
 
         pin = pinned()  # inside a run: the case it started in, as it was
         case_dir = (
@@ -182,7 +188,10 @@ class AuditWriter:
         # Validate: must be a directory with CASE.yaml
         if case_dir:
             path = Path(case_dir)
-            if path.is_dir() and (path / "CASE.yaml").exists():
+            found = path.is_dir() and self._has_case_yaml(path)
+            if found is None:
+                return None
+            if found:
                 return path / "audit"
         # Set-but-wrong or unset: read the active case pointer file
         if pin is not None:
@@ -197,12 +206,27 @@ class AuditWriter:
         if not case_dir:
             return None
         path = Path(case_dir)
-        if not path.is_dir() or not (path / "CASE.yaml").exists():
+        found = path.is_dir() and self._has_case_yaml(path)
+        if found is None:
+            return None
+        if not found:
             logger.warning(
                 "VHIR_CASE_DIR=%s is not a case directory, skipping audit", case_dir
             )
             return None
         return path / "audit"
+
+    @staticmethod
+    def _has_case_yaml(path: Path) -> bool | None:
+        """Whether the folder holds CASE.yaml; None (said through share_error)
+        when this process may not read it: a different fault from a share
+        that can't be reached."""
+        try:
+            return (path / "CASE.yaml").exists()
+        except OSError as e:
+            _set_share_error(f"CASE.yaml can't be read: {share_reason(e)}")
+            logger.warning("CASE.yaml can't be read: %s", share_reason(e))
+            return None
 
     def _next_audit_id(self) -> str:
         """Generate the next audit ID: {prefix}-{examiner}-{date}-{ulid}.

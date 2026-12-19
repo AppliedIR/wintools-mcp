@@ -546,3 +546,115 @@ def test_a_write_to_an_unreachable_share_recovers_its_session_first(share, monke
 def test_a_reachable_share_without_a_marker_is_still_refused(share):
     why = share_guard.check(str(share.root), "C-1")  # no marker written
     assert share_guard.is_refusal(why) and "has no case marker" in why
+
+
+# -- a box that refuses reads of CASE.yaml
+
+
+@pytest.fixture
+def no_case_yaml(monkeypatch):
+    """CASE.yaml can't be read (0600 on the share): checking it raises."""
+    from pathlib import Path
+
+    real_exists, real_stat = Path.exists, Path.stat
+
+    def exists(self, *a, **k):
+        if self.name == "CASE.yaml":
+            raise PermissionError(13, "Access is denied", str(self))
+        return real_exists(self, *a, **k)
+
+    def stat(self, *a, **k):
+        if self.name == "CASE.yaml":
+            raise PermissionError(13, "Access is denied", str(self))
+        return real_stat(self, *a, **k)
+
+    monkeypatch.setattr(Path, "exists", exists)
+    monkeypatch.setattr(Path, "stat", stat)
+
+
+def _health(monkeypatch, cfg):
+    from starlette.testclient import TestClient
+
+    from wintools_mcp import http_server
+
+    monkeypatch.setattr(http_server, "get_config", lambda: cfg)
+    with TestClient(
+        http_server.create_http_app(cfg), raise_server_exceptions=False
+    ) as client:
+        return client.get("/health").json()
+
+
+def test_a_joined_share_is_audited_though_case_yaml_cant_be_read(
+    share, no_case_yaml, monkeypatch
+):
+    share.mark("C-1")
+    writer = audit_mod.AuditWriter()
+    assert writer.log(tool="t", params={}, result_summary="x")
+    assert (share.root / "audit" / "wintools-mcp.jsonl").is_file()
+    assert audit_mod.share_error() == ""
+    assert "evidence_share" not in _health(monkeypatch, share.cfg)
+
+
+@pytest.mark.parametrize("text", WRONG, ids=WRONG_IDS)
+def test_an_unreadable_case_yaml_never_lets_a_wrong_marker_be_audited(
+    share, no_case_yaml, text
+):
+    share.mark(text)
+    writer = audit_mod.AuditWriter()
+    assert writer.log(tool="t", params={}, result_summary="x") is None
+    assert not (share.root / "audit" / "wintools-mcp.jsonl").exists()
+    assert share_guard.is_refusal(audit_mod.share_error())
+
+
+def test_a_run_pinned_to_one_case_is_not_audited_into_another(share, tmp_path):
+    share.mark("C-1")
+    other = tmp_path / "other"
+    (other / "audit").mkdir(parents=True)
+    (other / share_guard.MARKER).write_text("C-2")
+    cfg_b = WintoolsConfig()
+    cfg_b.share_root = cfg_b.case_dir = str(other)
+    cfg_b.active_case = "C-2"
+    with config_mod.pinned_case():  # started on case A (C-1)
+        config_mod._config = cfg_b  # the active case moves to B meanwhile
+        audit_mod.AuditWriter().log(tool="t", params={}, result_summary="x")
+    assert (share.root / "audit" / "wintools-mcp.jsonl").is_file()
+    assert not (other / "audit" / "wintools-mcp.jsonl").exists()
+
+
+@pytest.fixture
+def local_case(share, monkeypatch):
+    """Not joined: no share, the case found through VHIR_CASE_DIR."""
+    share.cfg.share_root = ""
+    share.cfg.active_case = ""
+    return share.root
+
+
+def test_not_joined_an_unreadable_case_yaml_gives_no_audit_and_says_why(
+    local_case, no_case_yaml, monkeypatch
+):
+    writer = audit_mod.AuditWriter()
+    assert writer.log(tool="t", params={}, result_summary="x") is None
+    assert audit_mod.share_error() == "CASE.yaml can't be read: access denied"
+    assert not (local_case / "audit" / "wintools-mcp.jsonl").exists()
+    body = _health(monkeypatch, WintoolsConfig())
+    assert body["evidence_share"] == "CASE.yaml can't be read: access denied"
+
+
+def test_not_joined_an_unreadable_case_yaml_via_the_pointer_says_why(
+    local_case, no_case_yaml, monkeypatch, tmp_path
+):
+    monkeypatch.delenv("VHIR_CASE_DIR")
+    home = tmp_path / "home"
+    (home / ".vhir").mkdir(parents=True)
+    (home / ".vhir" / "active_case").write_text(str(local_case))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    assert audit_mod.AuditWriter().log(tool="t", params={}, result_summary="x") is None
+    assert audit_mod.share_error() == "CASE.yaml can't be read: access denied"
+
+
+def test_not_joined_with_a_readable_case_yaml_is_audited_as_before(local_case):
+    writer = audit_mod.AuditWriter()
+    assert writer.log(tool="t", params={}, result_summary="x")
+    assert (local_case / "audit" / "wintools-mcp.jsonl").is_file()
+    assert audit_mod.share_error() == ""
