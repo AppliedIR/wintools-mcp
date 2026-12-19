@@ -137,7 +137,14 @@ def test_a_cap_below_one_is_refused_and_nothing_runs(case, ran, max_files):
 
 
 def test_every_scanned_file_is_reachable_with_its_exit_code_and_preview(case, ran):
-    resp = _scan(_dlls(case), filter_pattern="*.dll", max_files=30)
+    # The scan takes the folder in the order the file system lists it, which
+    # changes from run to run. With only 9 clean files among the 30 scanned,
+    # rows 21 to 30 always hold a flagged one, whatever that order is.
+    names = [f"evil_{i:02d}.dll" for i in range(21)]
+    names += [f"lib_{i:02d}.dll" for i in range(9)]
+    names += [f"n_{i}.txt" for i in range(20)]
+    folder = _files(case / "evidence" / "dlls", names)
+    resp = _scan(folder, filter_pattern="*.dll", max_files=30)
     flagged = [n for n, f in enumerate(ran, 1) if "evil" in Path(f).name]
     assert any(n > 20 for n in flagged)  # a flagged file past the inline rows
     assert len(resp["results"]) == 20
